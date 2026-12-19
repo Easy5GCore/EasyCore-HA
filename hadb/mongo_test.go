@@ -1,0 +1,428 @@
+package hadb
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/Easy5GCore/EasyOpen5GS/internal/hanode"
+)
+
+const (
+	hostA = "192.0.2.1:27017"
+	hostB = "192.0.2.2:27017"
+	local = "127.0.0.1:27017"
+)
+
+// statusReply is a replSetGetStatus answer: myState, applied optime seconds
+// and the members as (name, state, health).
+func statusReply(myState int, secs uint32, members []bson.M) bson.M {
+	return bson.M{
+		"set": "rs0", "myState": int32(myState),
+		"optimes": bson.M{"appliedOpTime": bson.M{"ts": bson.Timestamp{T: secs, I: 1}}},
+		"members": toA(members),
+	}
+}
+
+func toA(ms []bson.M) bson.A {
+	a := bson.A{}
+	for _, m := range ms {
+		a = append(a, m)
+	}
+	return a
+}
+
+func member(id int, host string, votes int) bson.M {
+	return bson.M{"_id": int32(id), "host": host, "votes": int32(votes), "priority": int32(votes)}
+}
+
+func cfgReply(version int, ms ...bson.M) bson.M {
+	return bson.M{"config": bson.M{"_id": "rs0", "version": int32(version), "members": toA(ms)}}
+}
+
+func lastReconfig(t *testing.T, f *fakeMongo) (mongoCall, bson.M) {
+	t.Helper()
+	for i := len(f.calls) - 1; i >= 0; i-- {
+		if f.calls[i].name == "replSetReconfig" {
+			return f.calls[i], asM(f.calls[i].cmd[0].Value)
+		}
+	}
+	t.Fatal("no replSetReconfig sent")
+	return mongoCall{}, nil
+}
+
+func isForce(c mongoCall) bool {
+	for _, e := range c.cmd {
+		if e.Key == "force" {
+			return e.Value == true
+		}
+	}
+	return false
+}
+
+func TestMongoPromoteForced(t *testing.T) {
+	r := newRig(t, hanode.B)
+	primary := false
+	r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+		switch name {
+		case "hello":
+			return bson.M{"isWritablePrimary": primary}, nil
+		case "replSetGetConfig":
+			return cfgReply(7, member(0, hostA, 1), member(1, hostB, 0)), nil
+		case "replSetReconfig":
+			primary = true
+			return bson.M{"ok": 1}, nil
+		}
+		return nil, errors.New("unexpected " + name)
+	}
+	if err := r.db.mongoPromote(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	c, cfg := lastReconfig(t, r.mongo)
+	ms := asList(cfg["members"])
+	if c.addr != local || !isForce(c) || len(ms) != 1 || ms[0]["host"] != hostB || asInt(ms[0]["votes"]) != 1 || asInt(ms[0]["priority"]) != 1 || asInt(cfg["version"]) != 8 {
+		t.Errorf("reconfig %v force=%t addr=%s", cfg, isForce(c), c.addr)
+	}
+	// Idempotent: primary and the only voter -> nothing more is sent.
+	r.mongo.calls = nil
+	r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+		if name == "hello" {
+			return bson.M{"isWritablePrimary": true}, nil
+		}
+		return cfgReply(8, member(1, hostB, 1)), nil
+	}
+	if err := r.db.mongoPromote(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range r.mongo.names() {
+		if strings.HasSuffix(n, "replSetReconfig") {
+			t.Error("reconfig on the second call")
+		}
+	}
+}
+
+func TestMongoPromoteGraceful(t *testing.T) {
+	r := newRig(t, hanode.B)
+	stepped := false
+	r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+		switch {
+		case name == "hello" && addr == local:
+			return bson.M{"isWritablePrimary": stepped}, nil
+		case name == "hello" && addr == hostA:
+			return bson.M{"isWritablePrimary": !stepped, "setName": "rs0"}, nil
+		case name == "replSetGetConfig" && addr == hostA:
+			return cfgReply(3, member(0, hostA, 1), member(1, hostB, 0)), nil
+		case name == "replSetGetConfig" && addr == local:
+			return cfgReply(5, member(0, hostA, 1), member(1, hostB, 1)), nil
+		case name == "replSetReconfig":
+			return bson.M{"ok": 1}, nil
+		case name == "replSetStepDown":
+			stepped = true
+			return nil, errors.New("connection closed")
+		}
+		return nil, errors.New("unexpected " + addr + " " + name)
+	}
+	if err := r.db.mongoPromote(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		local + " hello", local + " replSetGetConfig", hostA + " hello", hostA + " replSetGetConfig",
+		hostA + " replSetReconfig", hostA + " replSetStepDown", local + " hello", local + " replSetGetConfig", local + " replSetReconfig",
+	}
+	if strings.Join(r.mongo.names(), "|") != strings.Join(want, "|") {
+		t.Fatalf("sequence\n got %q\nwant %q", r.mongo.names(), want)
+	}
+	// First reconfig (on the active): this node becomes a voter; second (here): the peer loses its vote.
+	var recs []mongoCall
+	for _, c := range r.mongo.calls {
+		if c.name == "replSetReconfig" {
+			recs = append(recs, c)
+		}
+	}
+	m1 := asList(asM(recs[0].cmd[0].Value)["members"])
+	if asInt(m1[1]["votes"]) != 1 || asInt(m1[1]["priority"]) != 1 || isForce(recs[0]) {
+		t.Errorf("first reconfig %v", m1)
+	}
+	m2 := asList(asM(recs[1].cmd[0].Value)["members"])
+	if asInt(m2[0]["votes"]) != 0 || asInt(m2[0]["priority"]) != 0 || m2[0]["host"] != hostA || isForce(recs[1]) {
+		t.Errorf("second reconfig %v", m2)
+	}
+	// The step down waits for a caught-up secondary (no force).
+	for _, e := range r.mongo.calls[5].cmd {
+		if e.Key == "force" {
+			t.Error("graceful step down must not force")
+		}
+	}
+}
+
+func TestMongoPromoteGracefulPeerAlreadyDemoted(t *testing.T) {
+	r := newRig(t, hanode.B)
+	primary := false
+	r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+		switch {
+		case name == "hello" && addr == local:
+			return bson.M{"isWritablePrimary": primary}, nil
+		case name == "hello":
+			return bson.M{"isWritablePrimary": false}, nil
+		case name == "replSetGetConfig":
+			return cfgReply(3, member(0, hostA, 1), member(1, hostB, 0)), nil
+		case name == "replSetReconfig":
+			primary = true
+			return bson.M{"ok": 1}, nil
+		}
+		return nil, errors.New("unexpected " + name)
+	}
+	if err := r.db.mongoPromote(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	c, cfg := lastReconfig(t, r.mongo)
+	if !isForce(c) || len(asList(cfg["members"])) != 1 {
+		t.Errorf("a demoted peer takes no writes: %v", cfg)
+	}
+}
+
+func TestMongoPromoteGracefulPeerAway(t *testing.T) {
+	r := newRig(t, hanode.B)
+	r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+		if addr == hostA {
+			return nil, errors.New("no route")
+		}
+		if name == "hello" {
+			return bson.M{"isWritablePrimary": false}, nil
+		}
+		return cfgReply(3, member(0, hostA, 1), member(1, hostB, 0)), nil
+	}
+	if err := r.db.mongoPromote(ctx, false); err == nil {
+		t.Fatal("graceful promotion without the peer must fail; the controller uses forced")
+	}
+}
+
+func TestMongoDemote(t *testing.T) {
+	r := newRig(t, hanode.A)
+	stepped := false
+	r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+		switch name {
+		case "hello":
+			return bson.M{"isWritablePrimary": !stepped}, nil
+		case "replSetStepDown":
+			stepped = true
+			return bson.M{"ok": 1}, nil
+		}
+		return nil, errors.New("unexpected")
+	}
+	if err := r.db.mongoDemote(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(r.mongo.names(), "|"), local+" replSetStepDown") {
+		t.Error("no step down")
+	}
+	forced := false
+	for _, e := range r.mongo.calls[1].cmd {
+		forced = forced || (e.Key == "force" && e.Value == true)
+	}
+	if !forced {
+		t.Error("the standby is non-voting: the step down must be forced")
+	}
+	// Idempotent: a secondary is left alone.
+	r.mongo.calls = nil
+	if err := r.db.mongoDemote(ctx); err != nil || len(r.mongo.calls) != 1 {
+		t.Errorf("%v %v", err, r.mongo.names())
+	}
+}
+
+func TestMongoFollow(t *testing.T) {
+	sec := func(primary string) bson.M {
+		ms := []bson.M{{"name": hostB, "state": int32(2)}}
+		if primary != "" {
+			ms = append(ms, bson.M{"name": primary, "state": int32(1)})
+		}
+		return statusReply(2, 10, ms)
+	}
+	peerPrimary := bson.M{"isWritablePrimary": true, "setName": "rs0"}
+	cases := []struct {
+		name   string
+		status bson.M
+		serr   error
+		peer   bson.M
+		peerEr error
+		wipe   bool
+		reseed bool
+		fail   bool
+	}{
+		{name: "healthy", status: sec(hostA), peer: peerPrimary},
+		{name: "uninitialised", serr: &CommandError{Code: 94}, reseed: true, fail: true},
+		{name: "removed", serr: &CommandError{Code: 93}, peer: peerPrimary, wipe: true, reseed: true, fail: true},
+		{name: "removed, peer away", serr: &CommandError{Code: 93}, peerEr: errors.New("no route"), fail: true},
+		{name: "own primary", status: statusReply(1, 10, []bson.M{{"name": hostB, "state": int32(1)}}), peer: peerPrimary, wipe: true, reseed: true, fail: true},
+		{name: "own primary, peer away", status: statusReply(1, 10, nil), peerEr: errors.New("no route"), fail: true},
+		{name: "no primary", status: sec(""), fail: true},
+		{name: "fatal", status: statusReply(4, 10, nil), peer: peerPrimary, wipe: true, reseed: true, fail: true},
+		{name: "other primary", status: sec("198.51.100.7:27017"), peer: peerPrimary, wipe: true, reseed: true, fail: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t, hanode.B)
+			r.host.exist[r.db.d.MongoDBPath+".old"] = true
+			r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+				switch {
+				case name == "replSetGetStatus":
+					return c.status, c.serr
+				case name == "hello" && addr == hostA:
+					return c.peer, c.peerEr
+				case name == "hello":
+					return bson.M{"isWritablePrimary": false}, nil
+				}
+				return nil, errors.New("unexpected " + name)
+			}
+			err := r.db.mongoFollow(ctx)
+			if (err != nil) != c.fail || errors.Is(err, ErrNeedsReseed) != c.reseed {
+				t.Fatalf("err = %v", err)
+			}
+			wiped := has(r.host.log, "systemctl stop mongod.service")
+			if wiped != c.wipe {
+				t.Fatalf("wiped = %t", wiped)
+			}
+			if wiped {
+				want := []string{
+					"systemctl stop mongod.service", "remove /var/lib/mongodb.old",
+					"rename /var/lib/mongodb /var/lib/mongodb.old", "mkdir /var/lib/mongodb like /var/lib/mongodb.old",
+					"systemctl start mongod.service",
+				}
+				if strings.Join(r.host.log, "|") != strings.Join(want, "|") {
+					t.Errorf("wipe sequence %q", r.host.log)
+				}
+			}
+		})
+	}
+}
+
+// reseedRig is an active node whose set holds the given members.
+func reseedRig(t *testing.T, version int, peerState int, peerHealth int, ms ...bson.M) (*rig, *int) {
+	r := newRig(t, hanode.A)
+	cur := append([]bson.M{}, ms...)
+	ver := version
+	r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+		switch name {
+		case "hello":
+			return bson.M{"isWritablePrimary": true}, nil
+		case "replSetGetConfig":
+			return cfgReply(ver, cur...), nil
+		case "replSetGetStatus":
+			return statusReply(1, 10, []bson.M{{"name": hostB, "state": int32(peerState), "health": int32(peerHealth)}}), nil
+		case "replSetReconfig":
+			cfg := asM(cmd[0].Value)
+			cur = asList(cfg["members"])
+			ver = int(asInt(cfg["version"]))
+			return bson.M{"ok": 1}, nil
+		}
+		return nil, errors.New("unexpected " + name)
+	}
+	return r, &ver
+}
+
+func TestMongoReseedAddsPeer(t *testing.T) {
+	r, _ := reseedRig(t, 4, 0, 0, member(0, hostA, 1))
+	if err := r.db.mongoReseed(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, cfg := lastReconfig(t, r.mongo)
+	ms := asList(cfg["members"])
+	if len(ms) != 2 || ms[1]["host"] != hostB || asInt(ms[1]["_id"]) != 1 || asInt(ms[1]["votes"]) != 0 || asInt(ms[1]["priority"]) != 0 {
+		t.Errorf("members %v", ms)
+	}
+	// Idempotent: a syncing or synced non-voting peer is left alone.
+	for _, st := range []int{2, 5} {
+		r2, _ := reseedRig(t, 5, st, 1, member(0, hostA, 1), member(1, hostB, 0))
+		if err := r2.db.mongoReseed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range r2.mongo.names() {
+			if strings.HasSuffix(n, "replSetReconfig") {
+				t.Errorf("state %d: reconfig sent", st)
+			}
+		}
+	}
+}
+
+func TestMongoReseedReplacesUnhealthyPeer(t *testing.T) {
+	r, ver := reseedRig(t, 5, 6, 0, member(0, hostA, 1), member(3, hostB, 0))
+	if err := r.db.mongoReseed(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var recs []bson.M
+	for _, c := range r.mongo.calls {
+		if c.name == "replSetReconfig" {
+			recs = append(recs, asM(c.cmd[0].Value))
+			if isForce(c) {
+				t.Error("reseed reconfigs without force")
+			}
+		}
+	}
+	if len(recs) != 2 || len(asList(recs[0]["members"])) != 1 {
+		t.Fatalf("remove, then add: %v", recs)
+	}
+	ms := asList(recs[1]["members"])
+	if len(ms) != 2 || ms[1]["host"] != hostB || asInt(ms[1]["_id"]) != 1 || *ver != 7 {
+		t.Errorf("re-added as %v (version %d)", ms, *ver)
+	}
+}
+
+func TestMongoReseedInitiates(t *testing.T) {
+	r := newRig(t, hanode.A)
+	initiated := false
+	var cur []bson.M
+	r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+		switch name {
+		case "replSetGetConfig":
+			if !initiated {
+				return nil, &CommandError{Code: 94}
+			}
+			return cfgReply(1, cur...), nil
+		case "replSetInitiate":
+			initiated = true
+			doc := asM(cmd[0].Value)
+			cur = asList(doc["members"])
+			return bson.M{"ok": 1}, nil
+		case "hello":
+			return bson.M{"isWritablePrimary": initiated}, nil
+		case "replSetGetStatus":
+			return statusReply(1, 1, nil), nil
+		case "replSetReconfig":
+			cur = asList(asM(cmd[0].Value)["members"])
+			return bson.M{"ok": 1}, nil
+		}
+		return nil, errors.New("unexpected " + name)
+	}
+	if err := r.db.mongoReseed(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var init mongoCall
+	for _, c := range r.mongo.calls {
+		if c.name == "replSetInitiate" {
+			init = c
+		}
+	}
+	doc := asM(init.cmd[0].Value)
+	ms := asList(doc["members"])
+	if doc["_id"] != "rs0" || len(ms) != 1 || ms[0]["host"] != hostA {
+		t.Errorf("initiate %v: the member host is the link address", doc)
+	}
+	if len(cur) != 2 || cur[1]["host"] != hostB || asInt(cur[1]["votes"]) != 0 {
+		t.Errorf("peer not added: %v", cur)
+	}
+}
+
+func TestMongoReseedNotPrimary(t *testing.T) {
+	r := newRig(t, hanode.A)
+	r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+		if name == "hello" {
+			return bson.M{"isWritablePrimary": false}, nil
+		}
+		return cfgReply(1, member(0, hostA, 1)), nil
+	}
+	if err := r.db.mongoReseed(ctx); err == nil {
+		t.Fatal("a secondary must not re-seed")
+	}
+}
