@@ -10,7 +10,8 @@ import (
 func TestRenderMariaDBDropIn(t *testing.T) {
 	a := newRig(t, hanode.A).db.RenderMariaDBDropIn()
 	b := newRig(t, hanode.B).db.RenderMariaDBDropIn()
-	wantA := `# Managed by EasyOpen5GS (high availability). Do not edit.
+	wantA := `# Managed by EasyOpen5GS high availability: this file is rewritten.
+# Put local settings in a file that sorts later, such as 80-local.cnf.
 [mysqld]
 server_id = 1
 bind-address = 127.0.0.1,192.0.2.1
@@ -120,5 +121,63 @@ func TestEnsureSecretsAndUsers(t *testing.T) {
 	r3.host.files = map[string][]byte{}
 	if _, err := r3.db.secret(ctx, SecretAdmin); err == nil {
 		t.Error("a missing secret must be an error")
+	}
+}
+
+const operatorConf = `# local tuning
+storage:
+  dbPath: /var/lib/mongodb
+  wiredTiger:
+    engineConfig:
+      cacheSizeGB: 2   # keep small
+
+net:
+  port: 27017
+  bindIp: 127.0.0.1,198.51.100.5
+
+operationProfiling:
+  mode: slowOp
+`
+
+func TestInstallKeepsOperatorMongodConf(t *testing.T) {
+	r := newRig(t, hanode.A)
+	r.host.files[MongodConfPath] = []byte(operatorConf)
+	if _, err := r.db.Install(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := string(r.host.files[MongodConfPath])
+	for _, keep := range []string{"# local tuning", "cacheSizeGB: 2", "# keep small", "operationProfiling:", "mode: slowOp", "port: 27017", "bindIp: 127.0.0.1,198.51.100.5,192.0.2.1", "replSetName: rs0"} {
+		if !strings.Contains(got, keep) {
+			t.Errorf("lost %q:\n%s", keep, got)
+		}
+	}
+	r.host.log = nil
+	if changed, err := r.db.Install(ctx); err != nil || changed || has(r.host.log, "write "+MongodConfPath) {
+		t.Errorf("second run: %v %t %q", err, changed, r.host.log)
+	}
+}
+
+func TestInstallMongodConfConflict(t *testing.T) {
+	r := newRig(t, hanode.A)
+	r.host.files[MongodConfPath] = []byte("replication:\n  replSetName: other\n")
+	if _, err := r.db.Install(ctx); err == nil || !strings.Contains(err.Error(), "other") {
+		t.Fatalf("want a conflict error, got %v", err)
+	}
+	if string(r.host.files[MongodConfPath]) != "replication:\n  replSetName: other\n" {
+		t.Error("the file was changed")
+	}
+}
+
+func TestInstallMongodConfSectionsMissing(t *testing.T) {
+	r := newRig(t, hanode.B)
+	r.host.files[MongodConfPath] = []byte("storage:\n  dbPath: /data\n")
+	if _, err := r.db.Install(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := string(r.host.files[MongodConfPath])
+	for _, w := range []string{"dbPath: /data", "bindIp: 127.0.0.1,192.0.2.2", "replSetName: rs0"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("missing %q:\n%s", w, got)
+		}
 	}
 }

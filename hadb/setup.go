@@ -33,7 +33,8 @@ func (db *DB) serverID() int {
 // node. A single node never gets this file.
 func (db *DB) RenderMariaDBDropIn() string {
 	var b strings.Builder
-	b.WriteString("# Managed by EasyOpen5GS (high availability). Do not edit.\n")
+	b.WriteString("# Managed by EasyOpen5GS high availability: this file is rewritten.\n")
+	b.WriteString("# Put local settings in a file that sorts later, such as 80-local.cnf.\n")
 	b.WriteString("[mysqld]\n")
 	fmt.Fprintf(&b, "server_id = %d\n", db.serverID())
 	fmt.Fprintf(&b, "bind-address = 127.0.0.1,%s\n", db.node.Link)
@@ -89,7 +90,7 @@ func (db *DB) Install(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	g1, err := write(MongodConfPath, db.RenderMongodConf(), 0o644)
+	g1, err := db.installMongodConf(write)
 	if err != nil {
 		return false, err
 	}
@@ -113,6 +114,24 @@ func (db *DB) Install(ctx context.Context) (bool, error) {
 		}
 	}
 	return changed, nil
+}
+
+// installMongodConf sets the replica set name and the link address in
+// /etc/mongod.conf and keeps the operator's other settings; a missing file
+// becomes the stock file plus those two settings.
+func (db *DB) installMongodConf(write func(string, string, uint32) (bool, error)) (bool, error) {
+	cur, err := db.d.Host.ReadFile(MongodConfPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return write(MongodConfPath, db.RenderMongodConf(), 0o644)
+	}
+	if err != nil {
+		return false, err
+	}
+	out, changed, err := mergeMongodConf(cur, db.node.Link.String())
+	if err != nil || !changed {
+		return false, err
+	}
+	return write(MongodConfPath, string(out), 0o644)
 }
 
 // secretPath is the node-local file of a secret.
