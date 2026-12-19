@@ -70,6 +70,9 @@ type Peer struct {
 	Link       netip.Addr `yaml:"link"`
 	// VMID is the peer's Proxmox VM id, for status reads and fencing.
 	VMID int `yaml:"vmid"`
+	// WireGuardKey is the peer's WireGuard public key (base64): the pair
+	// link ha0 accepts only this key.
+	WireGuardKey string `yaml:"wireguard_public_key"`
 }
 
 // ErrNotPaired means the host has no node identity: a single node.
