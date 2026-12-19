@@ -1,0 +1,121 @@
+// Package hanode is a node's own identity in an EasyOpen5GS high-availability
+// pair: the values that differ between the two VMs of a pair and therefore
+// never come from the replicated database. /etc/easyopen5gs/node.yaml is the
+// authority; a host without the file is a single node (no HA).
+package hanode
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+
+	"github.com/goccy/go-yaml"
+)
+
+// Path is the node identity file.
+const Path = "/etc/easyopen5gs/node.yaml"
+
+// Runtime paths of the activation state. They live under /run (tmpfs), so a
+// rebooted node always comes back with nothing active: fail-closed.
+const (
+	RunDir = "/run/easyopen5gs/ha"
+	// ActiveMarker exists only while this node is the active node. The
+	// HA-managed units carry ConditionPathExists on it.
+	ActiveMarker = RunDir + "/active"
+	// NetworkDropinDir is where the floating service addresses are written,
+	// as networkd drop-ins of the persistent .network files
+	// (<NetworkDropinDir>/<file>.network.d/ha.conf).
+	NetworkDropinDir = "/run/systemd/network"
+	// ActiveTarget pulls in every HA-managed unit.
+	ActiveTarget = "easyopen5gs-ha-active.target"
+)
+
+// ID names a node within its pair.
+type ID string
+
+// Node ids. A is the node the pair was created from.
+const (
+	A ID = "a"
+	B ID = "b"
+)
+
+// Node is one node's identity.
+type Node struct {
+	ID       ID     `yaml:"id"`
+	Hostname string `yaml:"hostname"`
+	// Management is this node's own management address (the web UI and API
+	// of this node; heartbeats' second path).
+	Management netip.Addr `yaml:"management"`
+	// Transit is this node's address on the OSPF transit network; it is
+	// also the OSPF router ID.
+	Transit netip.Addr `yaml:"transit"`
+	// Loopback is this node's BGP loopback /32 (announced into OSPF, source
+	// of its BGP sessions, the `set src` of its OSPF-learned routes).
+	Loopback netip.Addr `yaml:"loopback"`
+	// Link is this node's address inside the encrypted pair link (WireGuard
+	// ha0): heartbeats, database replication, file sync. Not announced.
+	Link netip.Addr `yaml:"link"`
+	// Peer is the other node of the pair.
+	Peer Peer `yaml:"peer"`
+}
+
+// Peer is what a node knows about the other node.
+type Peer struct {
+	ID         ID         `yaml:"id"`
+	Hostname   string     `yaml:"hostname"`
+	Management netip.Addr `yaml:"management"`
+	Transit    netip.Addr `yaml:"transit"`
+	Loopback   netip.Addr `yaml:"loopback"`
+	Link       netip.Addr `yaml:"link"`
+	// VMID is the peer's Proxmox VM id, for status reads and fencing.
+	VMID int `yaml:"vmid"`
+}
+
+// ErrNotPaired means the host has no node identity: a single node.
+var ErrNotPaired = errors.New("not part of an HA pair")
+
+// Load reads the node identity from path. A missing file is ErrNotPaired.
+func Load(path string) (Node, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return Node{}, ErrNotPaired
+	}
+	if err != nil {
+		return Node{}, err
+	}
+	var n Node
+	if err := yaml.Unmarshal(b, &n); err != nil {
+		return Node{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return n, n.Validate()
+}
+
+// Validate checks that the identity is complete and self-consistent.
+func (n Node) Validate() error {
+	if n.ID != A && n.ID != B {
+		return fmt.Errorf("node id %q: want %q or %q", n.ID, A, B)
+	}
+	if n.Peer.ID == n.ID || (n.Peer.ID != A && n.Peer.ID != B) {
+		return fmt.Errorf("peer id %q: want the other of %q and %q", n.Peer.ID, A, B)
+	}
+	for _, f := range []struct {
+		name string
+		a    netip.Addr
+	}{
+		{"management", n.Management}, {"transit", n.Transit}, {"loopback", n.Loopback}, {"link", n.Link},
+		{"peer.management", n.Peer.Management}, {"peer.transit", n.Peer.Transit},
+		{"peer.loopback", n.Peer.Loopback}, {"peer.link", n.Peer.Link},
+	} {
+		if !f.a.Is4() {
+			return fmt.Errorf("%s: an IPv4 address is required", f.name)
+		}
+	}
+	if n.Management == n.Peer.Management || n.Transit == n.Peer.Transit || n.Loopback == n.Peer.Loopback || n.Link == n.Peer.Link {
+		return errors.New("this node and its peer share an address")
+	}
+	if n.Peer.VMID < 0 {
+		return errors.New("peer.vmid: must not be negative")
+	}
+	return nil
+}

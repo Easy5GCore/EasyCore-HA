@@ -1,0 +1,125 @@
+// Package ha is the high-availability controller of an EasyOpen5GS pair: two
+// VMs, one active and one standby. The active node holds the core's floating
+// service /32s and runs the core; the standby holds the same configuration and
+// replicated data with its services stopped and no service addresses.
+//
+// This file is the contract between the controller and the parts it drives:
+// the network and services (package hanet) and the databases (package hadb).
+// The controller decides; Actions carry the decisions out. Every Actions method
+// is idempotent: the controller calls them again from its reconcile loop.
+package ha
+
+import (
+	"context"
+	"time"
+)
+
+// Role is what a node is doing in the pair.
+type Role string
+
+// Roles. Only ACTIVE holds the floating addresses and runs the services.
+const (
+	RoleStandby   Role = "standby"
+	RolePromoting Role = "promoting"
+	RoleActive    Role = "active"
+	RoleDemoting  Role = "demoting"
+	RoleFault     Role = "fault" // cannot serve; never promotes until healthy
+)
+
+// Floating-interface OSPF costs. A node always promotes with CostPromoted, so
+// it wins over a stale LSA of a peer that died silently, and returns to
+// CostNormal once its own LSDB shows the peer's router-LSA without the
+// floating stubs.
+const (
+	CostNormal   = 10
+	CostPromoted = 5
+)
+
+// OSPF is this node's OSPF view, for the rules and the UI.
+type OSPF struct {
+	// Full is true when this node has a Full adjacency with the DR or BDR
+	// on the transit network.
+	Full bool `json:"full"`
+	// PeerStubsGone is true when the peer's router-LSA in this node's LSDB
+	// carries none of the floating stub links (or the peer has no LSA).
+	PeerStubsGone bool `json:"peer_stubs_gone"`
+}
+
+// Health is the state of this node's services and data.
+type Health struct {
+	// OK is true when every critical unit is active (or, on a standby,
+	// ready to start) and the databases answer.
+	OK bool `json:"ok"`
+	// Failing lists the critical units that have not been active for the
+	// failure window (active node only).
+	Failing []string `json:"failing,omitempty"`
+	// Detail is a short reason for the UI when !OK.
+	Detail string `json:"detail,omitempty"`
+}
+
+// Position is how far a node's replicated data has got: comparable between
+// the two nodes of a pair, for the "data current" precondition.
+type Position struct {
+	// MariaDB is the node's gtid_current_pos (applied on a replica,
+	// written on a primary).
+	MariaDB string `json:"mariadb"`
+	// Mongo is the optime of the last applied operation.
+	Mongo time.Time `json:"mongo"`
+}
+
+// Network applies a role to the network and the services.
+type Network interface {
+	// ApplyRole makes the host match role with the given floating-interface
+	// OSPF cost. For RoleActive: render and apply frr.conf for the active
+	// role and cost, write the floating-address networkd drop-ins under
+	// /run and reload networkd, create the active marker and start the
+	// active target. For RoleStandby/RoleFault: the reverse in the reverse
+	// order (stop the target, remove the marker, remove the drop-ins,
+	// render frr.conf for the standby role). Idempotent.
+	ApplyRole(ctx context.Context, role Role, cost int) error
+	// OSPF reports this node's OSPF view (vtysh JSON).
+	OSPF(ctx context.Context) (OSPF, error)
+	// Health reports the services' state. failWindow is how long a
+	// critical unit may be not active before it counts as failing.
+	Health(ctx context.Context, role Role, failWindow time.Duration) (Health, error)
+}
+
+// Data moves the databases between the primary and replica roles.
+type Data interface {
+	// Promote makes this node's databases primary. forced is true for a
+	// hard failover (the peer was fenced or is stopped): MongoDB is
+	// reconfigured to this node alone. Before turning MariaDB writable it
+	// waits until the relay log is applied.
+	Promote(ctx context.Context, forced bool) error
+	// Demote makes this node's databases read-only (MariaDB read_only=ON;
+	// MongoDB steps down). It does not start replication: the active node
+	// re-seeds a returning node (Reseed on the active side).
+	Demote(ctx context.Context) error
+	// Follow (standby) starts or checks replication from the peer.
+	Follow(ctx context.Context) error
+	// Reseed (active) rebuilds the peer's copy from scratch: MariaDB dump
+	// stream to the peer and replication from the matching GTID; MongoDB
+	// non-voting member re-added with an initial sync.
+	Reseed(ctx context.Context) error
+	// Position reports this node's replication position.
+	Position(ctx context.Context) (Position, error)
+	// CaughtUp reports whether this node has applied everything up to peer
+	// (the last position the peer reported while it was alive).
+	CaughtUp(ctx context.Context, peer Position) (bool, error)
+}
+
+// Fencer reads and stops the peer VM through the hypervisor (Proxmox).
+type Fencer interface {
+	// PeerState is the peer VM's state: "running", "stopped", "paused",
+	// plus any lock ("backup", "snapshot", ...).
+	PeerState(ctx context.Context) (state, lock string, err error)
+	// StopPeer powers the peer VM off and waits until it is stopped.
+	StopPeer(ctx context.Context, timeout time.Duration) error
+}
+
+// Actions is everything the controller drives.
+type Actions struct {
+	Network Network
+	Data    Data
+	Fencer  Fencer
+}
