@@ -123,3 +123,50 @@ type Actions struct {
 	Data    Data
 	Fencer  Fencer
 }
+
+// StatusFile is where the controller publishes this node's view every second
+// (written atomically). The API reads it to choose between the normal and the
+// standby mode and to answer GET /ha/role; a missing or stale file (older
+// than StatusStale) on a paired node means "not active".
+const (
+	StatusFile  = "/run/easyopen5gs/ha/status.json"
+	StatusStale = 5 * time.Second
+)
+
+// Status is the controller's published view.
+type Status struct {
+	Node        string    `json:"node"` // "a" or "b"
+	Role        Role      `json:"role"`
+	Term        uint64    `json:"term"`
+	Maintenance bool      `json:"maintenance"`
+	Updated     time.Time `json:"updated"`
+	OSPF        OSPF      `json:"ospf"`
+	Health      Health    `json:"health"`
+	Position    Position  `json:"position"`
+	Peer        PeerView  `json:"peer"`
+	// LastTransition is the last role change of this node and why.
+	LastTransition Transition `json:"last_transition"`
+}
+
+// PeerView is what this node last heard from its peer.
+type PeerView struct {
+	Node       string    `json:"node"`
+	Role       Role      `json:"role"`
+	Term       uint64    `json:"term"`
+	Management string    `json:"management"` // the peer's management address, for the standby page link
+	SeenLink   time.Time `json:"seen_link"`  // last valid heartbeat on the pair link
+	SeenMgmt   time.Time `json:"seen_mgmt"`  // last valid heartbeat on the management path
+	BadMAC     bool      `json:"bad_mac"`    // heartbeats arrive but fail authentication
+	Position   Position  `json:"position"`
+	OSPF       OSPF      `json:"ospf"`
+	Health     Health    `json:"health"`
+	VMState    string    `json:"vm_state,omitempty"` // from the hypervisor, when last read
+}
+
+// Transition is one role change.
+type Transition struct {
+	From   Role      `json:"from"`
+	To     Role      `json:"to"`
+	At     time.Time `json:"at"`
+	Reason string    `json:"reason"`
+}
