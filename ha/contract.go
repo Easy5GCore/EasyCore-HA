@@ -170,3 +170,8 @@ type Transition struct {
 	At     time.Time `json:"at"`
 	Reason string    `json:"reason"`
 }
+
+// HeartbeatPort is the port of the heartbeat between the two nodes, on the
+// pair link (ha0) and on the management path. The firewall opens it on ha0
+// only to the peer's link address.
+const HeartbeatPort = 7843
