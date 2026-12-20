@@ -95,8 +95,12 @@ type Controller struct {
 	s1Count                     int
 	degradedSince               time.Time
 	lastReconcile               time.Time
-	seedReqAt                   time.Time
-	ident                       string
+	// followBadSince: the follow job (this standby's replication) has
+	// failed since then (zero: it works); followErr is the last error.
+	followBadSince time.Time
+	followErr      string
+	seedReqAt      time.Time
+	ident          string
 	// Jobs (actions.go).
 	action  *job
 	bg      map[string]*job

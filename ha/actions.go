@@ -310,6 +310,7 @@ func (c *Controller) finishBackgroundLocked(j *job, now time.Time) {
 	case "follow":
 		switch {
 		case j.err == nil:
+			c.followBadSince, c.followErr = time.Time{}, ""
 			c.logOnceLocked("follow", slog.LevelInfo, "")
 			// Data-term event 3: caught-up replication from the
 			// active of term T.
@@ -319,9 +320,14 @@ func (c *Controller) finishBackgroundLocked(j *job, now time.Time) {
 				c.saveLocked()
 			}
 		case errors.Is(j.err, ErrNeedsReseed):
+			c.followBadSince, c.followErr = time.Time{}, "" // the re-seed alerts take over
 			c.logOnceLocked("follow", slog.LevelWarn, "replication from the active peer needs a re-seed", "err", j.err)
 			c.requestReseedLocked(j.err.Error())
 		default:
+			if c.followBadSince.IsZero() {
+				c.followBadSince = now
+			}
+			c.followErr = j.err.Error()
 			c.logOnceLocked("follow", slog.LevelError, "replication from the active peer", "err", j.err)
 		}
 	case "reseed":

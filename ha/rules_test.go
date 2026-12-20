@@ -986,3 +986,45 @@ func TestIdleRankingLostHold(t *testing.T) {
 		a2.wantRole(RoleActive)
 	}
 }
+
+// T7 on the throwaway pair: heartbeats dropped on the management path only.
+// No failover, but an alert: the pair runs on one path (no alert before, so
+// the lost redundancy went unseen).
+func TestHeartbeatPathDownAlert(t *testing.T) {
+	r := standbyBehind(t)
+	r.run(15*time.Second, r.beats(activePeer(1)))
+	if r.hasAlert("heartbeat-path") {
+		t.Fatal("alert with both paths up")
+	}
+	r.run(15*time.Second, r.beats(activePeer(1), pathLink))
+	r.wantRole(RoleStandby)
+	if !r.hasAlert("heartbeat-path") {
+		t.Fatal("no heartbeat-path alert with the management path down")
+	}
+	r.run(5*time.Second, r.beats(activePeer(1)))
+	if r.hasAlert("heartbeat-path") {
+		t.Fatal("the alert stays with both paths back")
+	}
+}
+
+// T8 on the throwaway pair: ha0 down on the standby stops its replication;
+// the follow errors were only logged. After 30 s of failing replication the
+// standby alerts; the alert clears when replication works again.
+func TestReplicationBrokenAlert(t *testing.T) {
+	r := standbyBehind(t)
+	r.data.set(func(d *fakeData) { d.followErr = errors.New("mariadb: replication is not running (io=false sql=true)") })
+	r.run(20*time.Second, r.beats(activePeer(1)))
+	if r.hasAlert("replication") {
+		t.Fatal("alert before 30 s")
+	}
+	r.run(20*time.Second, r.beats(activePeer(1)))
+	r.wantRole(RoleStandby)
+	if !r.hasAlert("replication") {
+		t.Fatal("no replication alert after 40 s of failing replication")
+	}
+	r.data.set(func(d *fakeData) { d.followErr = nil })
+	r.run(15*time.Second, r.beats(activePeer(1)))
+	if r.hasAlert("replication") {
+		t.Fatal("the alert stays with replication working")
+	}
+}
