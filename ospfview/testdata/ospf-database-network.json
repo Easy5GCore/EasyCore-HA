@@ -1,0 +1,36 @@
+{
+  "routerId":"198.51.100.229",
+  "networkLinkStates":{
+    "areas":{
+      "0.0.0.0":[
+        {
+          "lsaAge":412,
+          "options":"*|-|-|-|-|-|E|-",
+          "lsaFlags":6,
+          "lsaType":"network-LSA",
+          "linkStateId":"198.51.100.1",
+          "advertisingRouter":"203.0.113.201",
+          "lsaSeqNumber":"80000a1c",
+          "checksum":"4f2e",
+          "length":44,
+          "networkMask":24,
+          "attchedRouters":{
+            "203.0.113.201":{"attachedRouterId":"203.0.113.201"},
+            "198.51.100.2":{"attachedRouterId":"198.51.100.2"},
+            "198.51.100.220":{"attachedRouterId":"198.51.100.220"},
+            "198.51.100.223":{"attachedRouterId":"198.51.100.223"},
+            "198.51.100.229":{"attachedRouterId":"198.51.100.229"}
+          }
+        },
+        {
+          "lsaAge":3600,
+          "lsaType":"network-LSA",
+          "linkStateId":"203.0.113.201",
+          "advertisingRouter":"203.0.113.201",
+          "networkMask":24,
+          "attachedRouters":[{"attachedRouterId":"203.0.113.201"},{"attachedRouterId":"203.0.113.209"}]
+        }
+      ]
+    }
+  }
+}
