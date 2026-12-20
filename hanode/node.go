@@ -71,6 +71,12 @@ type Node struct {
 	// node (off on HA nodes by default until it is tested with the
 	// upstream router: it is live the moment it is enabled).
 	TransitBFD bool `yaml:"transit_bfd,omitempty"`
+	// MACs are this node's own ethernet interfaces (name -> permanent MAC
+	// address), recorded at adopt and join. The network model is the
+	// pair's (replicated from the node it was planned on): its ethernet
+	// interfaces carry that node's MACs, which must not pin this node's
+	// names (node b lost its management interface at the first reboot).
+	MACs map[string]string `yaml:"macs,omitempty"`
 	// Peer is the other node of the pair.
 	Peer Peer `yaml:"peer"`
 }
