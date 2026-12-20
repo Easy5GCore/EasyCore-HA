@@ -157,29 +157,57 @@ func TestMongoPromoteGraceful(t *testing.T) {
 	}
 }
 
+// The released peer already stepped down (its release demotes first). When
+// this node has applied the peer's last write the peer stays in the set as a
+// non-voting member: it follows on, no archive and no re-seed (throwaway
+// pair: every planned switchover re-seeded the old active). When this node
+// stays behind, the peer is dropped (forced reconfig to this node alone).
 func TestMongoPromoteGracefulPeerAlreadyDemoted(t *testing.T) {
-	r := newRig(t, hanode.B)
-	primary := false
-	r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
-		switch {
-		case name == "hello" && addr == local:
-			return bson.M{"isWritablePrimary": primary}, nil
-		case name == "hello":
-			return bson.M{"isWritablePrimary": false}, nil
-		case name == "replSetGetConfig":
-			return cfgReply(3, member(0, hostA, 1), member(1, hostB, 0)), nil
-		case name == "replSetReconfig":
-			primary = true
-			return bson.M{"ok": 1}, nil
+	status := func(sec uint32) bson.M {
+		return bson.M{"optimes": bson.M{"appliedOpTime": bson.M{"ts": bson.Timestamp{T: sec, I: 1}, "t": int64(4)}}}
+	}
+	for _, tc := range []struct {
+		name    string
+		mine    uint32
+		members int
+	}{{"caught up", 100, 2}, {"behind", 99, 1}} {
+		r := newRig(t, hanode.B)
+		primary := false
+		r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+			switch {
+			case name == "hello" && addr == local:
+				return bson.M{"isWritablePrimary": primary}, nil
+			case name == "hello":
+				return bson.M{"isWritablePrimary": false}, nil
+			case name == "replSetGetStatus" && addr == local:
+				return status(tc.mine), nil
+			case name == "replSetGetStatus":
+				return status(100), nil
+			case name == "replSetGetConfig":
+				return cfgReply(3, member(0, hostA, 1), member(1, hostB, 0)), nil
+			case name == "replSetReconfig":
+				primary = true
+				return bson.M{"ok": 1}, nil
+			}
+			return nil, errors.New("unexpected " + name)
 		}
-		return nil, errors.New("unexpected " + name)
-	}
-	if err := r.db.mongoPromote(ctx, false); err != nil {
-		t.Fatal(err)
-	}
-	c, cfg := lastReconfig(t, r.mongo)
-	if !isForce(c) || len(asList(cfg["members"])) != 1 {
-		t.Errorf("a demoted peer takes no writes: %v", cfg)
+		if err := r.db.mongoPromote(ctx, false); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		c, cfg := lastReconfig(t, r.mongo)
+		ms := asList(cfg["members"])
+		if !isForce(c) || c.addr != local || len(ms) != tc.members {
+			t.Fatalf("%s: reconfig %v force=%t addr=%s", tc.name, cfg, isForce(c), c.addr)
+		}
+		for _, m := range ms {
+			want := 0
+			if asStr(m["host"]) == hostB {
+				want = 1
+			}
+			if asInt(m["votes"]) != int64(want) || asInt(m["priority"]) != int64(want) {
+				t.Errorf("%s: member %v, want votes/priority %d", tc.name, m, want)
+			}
+		}
 	}
 }
 

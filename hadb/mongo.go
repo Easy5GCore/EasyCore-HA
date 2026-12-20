@@ -218,6 +218,11 @@ func (db *DB) mongoOptime(ctx context.Context) (optime, error) {
 		}
 		return optime{}, err
 	}
+	return appliedOptime(r)
+}
+
+// appliedOptime reads the applied optime from a replSetGetStatus reply.
+func appliedOptime(r bson.M) (optime, error) {
 	ap := asM(asM(r["optimes"])["appliedOpTime"])
 	ts, ok := ap["ts"].(bson.Timestamp)
 	if !ok {
@@ -274,8 +279,17 @@ func (db *DB) mongoPromote(ctx context.Context, forced bool) error {
 		return db.forceAlone(ctx, cfg, self)
 	}
 	if !asBool(hp["isWritablePrimary"]) {
-		// The peer already stepped down (Demote ran first): nobody can
-		// reconfigure the set normally, and the peer takes no writes.
+		// The peer already stepped down (its release ran Demote first):
+		// nobody can reconfigure the set normally, and the peer takes no
+		// writes. Once this node has applied the peer's last write, the
+		// peer stays in the set as a non-voting member and follows on, as
+		// MariaDB's released node does; dropping it meant an archive and a
+		// full re-seed of the old active after every planned switchover.
+		// A node that cannot catch up drops the peer (it re-seeds).
+		if db.caughtUpWith(ctx, peer) {
+			return db.forceKeepPeer(ctx, cfg, self, peer)
+		}
+		db.log.Warn("this node did not catch up with the released peer's last write: reconfiguring the set to this node alone", "peer", peer, "after", fmt.Sprintf("%ds", peerWait))
 		return db.forceAlone(ctx, cfg, self)
 	}
 	pcfg, err := db.getConfig(ctx, peer)
@@ -323,6 +337,42 @@ func (db *DB) initiateAlone(ctx context.Context, self string) error {
 	}}}
 	if _, err := db.run(ctx, localMongo(), init); err != nil {
 		return fmt.Errorf("replSetInitiate: %w", err)
+	}
+	return db.waitWritable(ctx, localMongo())
+}
+
+// caughtUpWith polls (peerWait) until this node has applied the last
+// operation the (stepped down) peer applied.
+func (db *DB) caughtUpWith(ctx context.Context, peer string) bool {
+	ok, _ := db.poll(ctx, peerWait, func() (bool, error) {
+		r, err := db.run(ctx, peer, bson.D{{Key: "replSetGetStatus", Value: 1}})
+		if err != nil {
+			return false, nil
+		}
+		theirs, err := appliedOptime(r)
+		if err != nil {
+			return false, nil
+		}
+		mine, err := db.mongoOptime(ctx)
+		if err != nil || mine.at.IsZero() {
+			return false, nil
+		}
+		return !mine.before(theirs), nil
+	})
+	return ok
+}
+
+// forceKeepPeer reconfigures the set, with force, to self as its voter and
+// the peer as a non-voting member (the standby's place in the set).
+func (db *DB) forceKeepPeer(ctx context.Context, cfg bson.M, self, peer string) error {
+	me, _ := memberByHost(cfg, self)
+	pm, _ := memberByHost(cfg, peer)
+	if me == nil || pm == nil {
+		return db.forceAlone(ctx, cfg, self)
+	}
+	setMembers(cfg, []bson.M{voter(me, true), voter(pm, false)})
+	if err := db.reconfig(ctx, localMongo(), cfg, true); err != nil {
+		return fmt.Errorf("forced reconfig to this node as the voter: %w", err)
 	}
 	return db.waitWritable(ctx, localMongo())
 }
