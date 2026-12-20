@@ -287,6 +287,36 @@ func TestMongoDemote(t *testing.T) {
 	}
 }
 
+// A mongod that has crashed (mongod.service failed: the old active's mongod
+// aborts when it cannot roll back after an unplanned failover) takes no
+// writes: the demotion succeeds without it, so the node can leave FAULT and
+// have its copy re-seeded. A mongod that is merely down still fails it.
+func TestMongoDemoteCrashed(t *testing.T) {
+	for _, crashed := range []bool{true, false} {
+		r := newRig(t, hanode.A)
+		r.host.failed = map[string]bool{mongod: crashed}
+		r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+			return nil, errors.New("dial tcp 127.0.0.1:27017: connect: connection refused")
+		}
+		err := r.db.mongoDemote(ctx)
+		if (err == nil) != crashed {
+			t.Errorf("crashed=%t: err = %v", crashed, err)
+		}
+		if len(r.host.log) != 0 {
+			t.Errorf("crashed=%t: the demotion changed the host: %q", crashed, r.host.log)
+		}
+	}
+	// A command error from a running mongod is never taken for a crash.
+	r := newRig(t, hanode.A)
+	r.host.failed = map[string]bool{mongod: true}
+	r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+		return nil, &CommandError{Code: 13, Message: "unauthorized"}
+	}
+	if err := r.db.mongoDemote(ctx); err == nil {
+		t.Error("a command error passed as demoted")
+	}
+}
+
 func TestMongoFollow(t *testing.T) {
 	sec := func(primary string) bson.M {
 		ms := []bson.M{{"name": hostB, "state": int32(2)}}
@@ -297,13 +327,14 @@ func TestMongoFollow(t *testing.T) {
 	}
 	peerPrimary := bson.M{"isWritablePrimary": true, "setName": "rs0"}
 	cases := []struct {
-		name   string
-		status bson.M
-		serr   error
-		peer   bson.M
-		peerEr error
-		reseed bool
-		fail   bool
+		name    string
+		status  bson.M
+		serr    error
+		peer    bson.M
+		peerEr  error
+		crashed bool // mongod.service failed
+		reseed  bool
+		fail    bool
 	}{
 		{name: "healthy", status: sec(hostA), peer: peerPrimary},
 		{name: "uninitialised", serr: &CommandError{Code: 94}, reseed: true, fail: true},
@@ -314,10 +345,17 @@ func TestMongoFollow(t *testing.T) {
 		{name: "no primary", status: sec(""), fail: true},
 		{name: "fatal", status: statusReply(4, 10, nil), peer: peerPrimary, reseed: true, fail: true},
 		{name: "other primary", status: sec("198.51.100.7:27017"), peer: peerPrimary, reseed: true, fail: true},
+		// An old active's mongod that aborted on the rollback after an
+		// unplanned failover: re-seeded (it aborts again on every start).
+		{name: "crashed", serr: errors.New("connection refused"), crashed: true, peer: peerPrimary, reseed: true, fail: true},
+		{name: "crashed, peer away", serr: errors.New("connection refused"), crashed: true, peerEr: errors.New("no route"), fail: true},
+		// Down without a crash (stopped, starting): an error, no re-seed.
+		{name: "down", serr: errors.New("connection refused"), peer: peerPrimary, fail: true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			r := newRig(t, hanode.B)
+			r.host.failed = map[string]bool{mongod: c.crashed}
 			r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
 				switch {
 				case name == "replSetGetStatus":

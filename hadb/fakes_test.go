@@ -91,11 +91,18 @@ type fakeHost struct {
 	exist     map[string]bool
 	listed    []string
 	toFileErr error
+	failed    map[string]bool // units `systemctl is-failed` reports failed
 }
 
 func newFakeHost() *fakeHost { return &fakeHost{files: map[string][]byte{}, exist: map[string]bool{}} }
 
 func (h *fakeHost) Systemctl(_ context.Context, verb, unit string) error {
+	if verb == "is-failed" { // a query: not logged with the changes
+		if h.failed[unit] {
+			return nil
+		}
+		return errors.New("exit status 1")
+	}
 	h.log = append(h.log, "systemctl "+verb+" "+unit)
 	return nil
 }

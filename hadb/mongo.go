@@ -405,11 +405,27 @@ func isConnErr(err error) bool {
 	return !errors.As(err, &ce)
 }
 
+// mongodCrashed reports whether mongod.service has failed: it exited on a
+// crash or an abort and systemd does not start it again. An old active's
+// mongod does that after an unplanned failover when it cannot roll back to
+// the new primary's history (it held the only vote, so its last writes
+// count as committed and MongoDB aborts on an invariant rather than undo
+// them); it aborts again on every start.
+func (db *DB) mongodCrashed(ctx context.Context) bool {
+	return db.d.Host.Systemctl(ctx, "is-failed", mongod) == nil
+}
+
 // mongoDemote steps this node down when it is primary. force: the standby is
-// non-voting, so no electable secondary exists to wait for.
+// non-voting, so no electable secondary exists to wait for. A mongod that
+// has crashed takes no writes: it is demoted as it is (Follow then has its
+// copy re-seeded).
 func (db *DB) mongoDemote(ctx context.Context) error {
 	h, err := db.hello(ctx, localMongo())
 	if err != nil {
+		if isConnErr(err) && db.mongodCrashed(ctx) {
+			db.log.Warn("MongoDB is down (mongod.service failed): it takes no writes, there is nothing to step down", "err", err)
+			return nil
+		}
 		return err
 	}
 	if !asBool(h["isWritablePrimary"]) {
@@ -437,7 +453,7 @@ func (db *DB) mongoDemote(ctx context.Context) error {
 
 // mongoFollow (standby) checks that this mongod is a healthy member of the
 // active node's set. A copy that is primary of its own old set, removed from
-// the set or fatally behind is set aside and replaced by an empty database:
+// the set, fatally behind or crashed (mongod.service failed) is set aside and replaced by an empty database:
 // the active node adds it back and it syncs from scratch.
 func (db *DB) mongoFollow(ctx context.Context) error {
 	peer := db.peerMongo()
@@ -447,6 +463,8 @@ func (db *DB) mongoFollow(ctx context.Context) error {
 		return fmt.Errorf("not a member of any replica set yet: %w", ErrNeedsReseed)
 	case c == codeInvalidReplicaSetConfig:
 		return db.reseedIfPeerPrimary(ctx, peer, "removed from the set")
+	case serr != nil && isConnErr(serr) && db.mongodCrashed(ctx):
+		return db.reseedIfPeerPrimary(ctx, peer, "mongod.service failed (a copy that cannot roll back to the active node's history aborts on every start)")
 	case serr != nil:
 		return serr
 	}
