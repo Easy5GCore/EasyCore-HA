@@ -2,15 +2,16 @@ package ha
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,62 +42,125 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
-// pausableClock is the real clock, except that Now blocks while paused:
-// every goroutine of the controller stops at its next reading, like a
-// paused VM.
-type pausableClock struct{ mu sync.RWMutex }
+// ------------------------------------------------------------------- world
 
-func (c *pausableClock) Now() time.Time {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return time.Now()
+// Documentation addresses: the pair's router IDs are its transit addresses
+// (testNodes), the upstream router is the transit network's DR.
+var (
+	testUpstream = netip.MustParseAddr("198.51.100.254")
+	testFloating = []netip.Addr{netip.MustParseAddr("192.0.2.30"), netip.MustParseAddr("192.0.2.31")}
+	testForeign  = netip.MustParseAddr("198.51.100.3")
+)
+
+// wnode is one router as the area's database shows it.
+type wnode struct {
+	lsa      bool // its router-LSA is in the database
+	attached bool // two-way on the transit network (the DR lists it)
+	cost     int  // its floating stubs' cost, 0 for none
+	age      int  // its router-LSA's age
 }
 
-func (c *pausableClock) Pause()  { c.mu.Lock() }
-func (c *pausableClock) Resume() { c.mu.Unlock() }
+// world is the OSPF area both nodes read: what the routers see.
+type world struct {
+	mu      sync.Mutex
+	nodes   map[netip.Addr]*wnode
+	dr      bool // the upstream router is up and DR
+	foreign int  // a foreign router's floating stub cost (0: none)
+}
+
+func newWorld() *world {
+	a, b := testNodes()
+	return &world{dr: true, nodes: map[netip.Addr]*wnode{
+		a.Transit: {lsa: true, attached: true},
+		b.Transit: {lsa: true, attached: true},
+	}}
+}
+
+func (w *world) set(rid netip.Addr, f func(n *wnode)) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	f(w.nodes[rid])
+}
+
+func (w *world) get(rid netip.Addr) wnode {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return *w.nodes[rid]
+}
+
+func (w *world) lsdb() LSDB {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var db LSDB
+	attached := []netip.Addr{testUpstream}
+	if w.dr {
+		db.Routers = append(db.Routers, RouterLSA{Router: testUpstream, Links: []RouterLink{{Type: LinkTransit, ID: testUpstream, Cost: 10}}})
+	}
+	add := func(rid netip.Addr, n wnode) {
+		if !n.lsa {
+			return
+		}
+		// Without a DR the transit network is a stub network.
+		lsa := RouterLSA{Router: rid, Age: n.age}
+		if w.dr {
+			lsa.Links = append(lsa.Links, RouterLink{Type: LinkTransit, ID: testUpstream, Cost: 65535})
+		}
+		if n.cost > 0 {
+			for _, f := range testFloating {
+				lsa.Links = append(lsa.Links, RouterLink{Type: LinkStub, ID: f, Bits: 32, Cost: n.cost})
+			}
+		}
+		db.Routers = append(db.Routers, lsa)
+		if n.attached {
+			attached = append(attached, rid)
+		}
+	}
+	for rid, n := range w.nodes {
+		add(rid, *n)
+	}
+	if w.foreign > 0 {
+		add(testForeign, wnode{lsa: true, attached: true, cost: w.foreign})
+	}
+	if w.dr {
+		db.Networks = []NetworkLSA{{ID: testUpstream, Router: testUpstream, Attached: attached}}
+	}
+	return db
+}
 
 // ---------------------------------------------------------------- observer
 
 // observer is shared by the fakes of both nodes of a pair: it records who
-// holds the service (ApplyRole(active) until ApplyRole(standby/fault) or a
-// fencing stop) and flags two holders at once.
+// holds the service and flags two routed holders at once.
 type observer struct {
 	mu         sync.Mutex
-	holding    map[string]bool
+	w          *world
+	holding    map[string]netip.Addr
 	violations []string
 	events     []string
 }
 
-func newObserver() *observer { return &observer{holding: map[string]bool{}} }
+func newObserver(w *world) *observer { return &observer{w: w, holding: map[string]netip.Addr{}} }
 
-func (o *observer) apply(id string, r Role) {
+func (o *observer) event(id string, what string, rid netip.Addr, active bool) {
 	if o == nil {
 		return
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.events = append(o.events, id+":"+string(r))
-	if r != RoleActive {
-		o.holding[id] = false
+	o.events = append(o.events, id+":"+what)
+	if !active {
+		delete(o.holding, id)
 		return
 	}
-	for other, h := range o.holding {
-		if other != id && h {
-			o.violations = append(o.violations, fmt.Sprintf("%s became active while %s holds the service", id, other))
+	if _, already := o.holding[id]; already {
+		return // a re-assertion (reconcile), not a new holder
+	}
+	for other, orid := range o.holding {
+		if other != id && o.w.get(orid).attached {
+			o.violations = append(o.violations, fmt.Sprintf("%s became active while %s holds the service and is routed", id, other))
 		}
 	}
-	o.holding[id] = true
-}
-
-// stopped: the node's VM was powered off (fenced).
-func (o *observer) stopped(id string) {
-	if o == nil {
-		return
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.events = append(o.events, id+":vm-stopped")
-	o.holding[id] = false
+	o.holding[id] = rid
 }
 
 func (o *observer) check(t *testing.T) {
@@ -104,59 +168,213 @@ func (o *observer) check(t *testing.T) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if len(o.violations) > 0 {
-		t.Fatalf("two nodes held the service at once: %v (events %v)", o.violations, o.events)
+		t.Fatalf("two routed holders at once: %v (events %v)", o.violations, o.events)
 	}
 }
 
 // ------------------------------------------------------------------ fakes
 
-type fakeNetwork struct {
-	mu       sync.Mutex
-	id       string
-	obs      *observer
-	ospf     OSPF
-	health   Health
-	applyErr map[Role]error
-	calls    []string
-	role     Role
-	cost     int
-	onApply  func(role Role, cost int)
+// gateLog records the side effects the fakes made and refused.
+type gateLog struct {
+	mu      sync.Mutex
+	made    []string
+	refused []string
 }
 
-func newFakeNetwork(id string, obs *observer) *fakeNetwork {
-	return &fakeNetwork{id: id, obs: obs, ospf: OSPF{Full: true, PeerStubsGone: true}, health: Health{OK: true}, applyErr: map[Role]error{}}
-}
-
-func (n *fakeNetwork) ApplyRole(_ context.Context, role Role, cost int) error {
-	n.mu.Lock()
-	n.calls = append(n.calls, fmt.Sprintf("apply:%s:%d", role, cost))
-	err := n.applyErr[role]
-	hook := n.onApply
-	if err == nil {
-		n.role, n.cost = role, cost
-	}
-	n.mu.Unlock()
+func (g *gateLog) do(ctx context.Context, what string) bool {
+	err := Permit(ctx)
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	if err != nil {
-		return err
+		g.refused = append(g.refused, what)
+		return false
 	}
-	if hook != nil {
-		hook(role, cost)
-	}
-	n.obs.apply(n.id, role)
-	return nil
+	g.made = append(g.made, what)
+	return true
 }
 
-func (n *fakeNetwork) OSPF(context.Context) (OSPF, error) {
+func (g *gateLog) Made() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.made)
+}
+
+func (g *gateLog) Refused() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.refused)
+}
+
+// blocker makes a fake call hang until the test releases it.
+type blocker struct {
+	mu      sync.Mutex
+	ch      map[string]chan struct{}
+	waiting map[string]int
+}
+
+func (b *blocker) block(what string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ch == nil {
+		b.ch, b.waiting = map[string]chan struct{}{}, map[string]int{}
+	}
+	b.ch[what] = make(chan struct{})
+}
+
+func (b *blocker) release(what string) {
+	b.mu.Lock()
+	ch := b.ch[what]
+	delete(b.ch, what)
+	b.mu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
+// blocked counts the calls hanging on a block that is still in place.
+func (b *blocker) blocked() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := 0
+	for what := range b.ch {
+		n += b.waiting[what]
+	}
+	return n
+}
+
+// wait hangs while what is blocked (it ignores ctx: a stuck call).
+func (b *blocker) wait(what string) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	ch := b.ch[what]
+	if ch != nil {
+		b.waiting[what]++
+	}
+	b.mu.Unlock()
+	if ch == nil {
+		return
+	}
+	<-ch
+	b.mu.Lock()
+	b.waiting[what]--
+	b.mu.Unlock()
+}
+
+type fakeNetwork struct {
+	mu         sync.Mutex
+	id         string
+	rid        netip.Addr
+	w          *world
+	obs        *observer
+	gate       *gateLog
+	blk        *blocker
+	health     Health
+	healthErr  error
+	routingErr error
+	local      []netip.Addr
+	guard      bool
+	marker     bool
+	calls      []string
+	errs       map[string]error
+	onActivate func(cost int)
+}
+
+func newFakeNetwork(id string, rid netip.Addr, w *world, obs *observer, blk *blocker) *fakeNetwork {
+	return &fakeNetwork{id: id, rid: rid, w: w, obs: obs, gate: &gateLog{}, blk: blk, health: Health{OK: true}, guard: true, errs: map[string]error{}}
+}
+
+func (n *fakeNetwork) rec(s string) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.ospf, nil
+	n.calls = append(n.calls, s)
+	return n.errs[s]
+}
+
+func (n *fakeNetwork) Routing(context.Context) (Routing, error) {
+	n.mu.Lock()
+	err, local := n.routingErr, slices.Clone(n.local)
+	n.mu.Unlock()
+	if err != nil {
+		return Routing{}, err
+	}
+	n.blk.wait("routing")
+	dr := netip.Addr{}
+	if n.w.dr {
+		dr = testUpstream
+	}
+	return Routing{LSDB: n.w.lsdb(), Floating: slices.Clone(testFloating), Local: local, DR: dr}, nil
 }
 
 func (n *fakeNetwork) Health(context.Context, Role, time.Duration) (Health, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.health, nil
+	h := n.health
+	h.Guard = map[bool]string{true: "on", false: "off"}[n.guard]
+	return h, n.healthErr
 }
+
+func (n *fakeNetwork) Guard(ctx context.Context, on bool) error {
+	if err := n.rec(fmt.Sprintf("guard:%t", on)); err != nil {
+		return err
+	}
+	if !n.gate.do(ctx, fmt.Sprintf("guard:%t", on)) {
+		return Permit(ctx)
+	}
+	n.mu.Lock()
+	n.guard = on
+	n.mu.Unlock()
+	return nil
+}
+
+func (n *fakeNetwork) Activate(ctx context.Context, cost int) error {
+	if err := n.rec(fmt.Sprintf("activate:%d", cost)); err != nil {
+		return err
+	}
+	n.blk.wait("activate")
+	if !n.gate.do(ctx, "addresses") {
+		return Permit(ctx)
+	}
+	n.mu.Lock()
+	n.local = slices.Clone(testFloating)
+	hook := n.onActivate
+	n.mu.Unlock()
+	n.w.set(n.rid, func(w *wnode) { w.cost, w.age = cost, 0 })
+	if hook != nil {
+		hook(cost)
+	}
+	if !n.gate.do(ctx, "target") {
+		return Permit(ctx)
+	}
+	n.mu.Lock()
+	n.marker = true
+	n.mu.Unlock()
+	n.obs.event(n.id, "active", n.rid, true)
+	return nil
+}
+
+func (n *fakeNetwork) giveUp(ctx context.Context, what string) error {
+	if err := n.rec(what); err != nil {
+		return err
+	}
+	n.blk.wait(what)
+	if !n.gate.do(ctx, what) {
+		return Permit(ctx)
+	}
+	n.mu.Lock()
+	n.guard, n.local, n.marker = true, nil, false
+	n.mu.Unlock()
+	n.w.set(n.rid, func(w *wnode) { w.cost = 0 })
+	n.obs.event(n.id, what, n.rid, false)
+	return nil
+}
+
+func (n *fakeNetwork) Standby(ctx context.Context, role Role) error {
+	return n.giveUp(ctx, "standby:"+string(role))
+}
+func (n *fakeNetwork) Release(ctx context.Context) error { return n.giveUp(ctx, "release") }
+func (n *fakeNetwork) Kill(ctx context.Context) error    { return n.giveUp(ctx, "kill") }
 
 func (n *fakeNetwork) set(f func(n *fakeNetwork)) {
 	n.mu.Lock()
@@ -167,53 +385,70 @@ func (n *fakeNetwork) set(f func(n *fakeNetwork)) {
 func (n *fakeNetwork) Calls() []string {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return append([]string(nil), n.calls...)
+	return slices.Clone(n.calls)
+}
+
+func (n *fakeNetwork) count(prefix string) int {
+	k := 0
+	for _, c := range n.Calls() {
+		if strings.HasPrefix(c, prefix) {
+			k++
+		}
+	}
+	return k
 }
 
 type fakeData struct {
 	mu         sync.Mutex
 	calls      []string
-	log        *callLog
+	blk        *blocker
+	gate       *gateLog
 	caughtUp   bool
 	promoteErr error
 	demoteErr  error
 	followErr  error
+	archiveErr error
+	probeErr   error
 	pos        Position
 	lastPeer   Position
-	// Enforce: the roles asked for (not in calls: other tests compare those
-	// sequences), and what the next calls report as changed.
 	enforced   []Role
 	enforceOut []string
 	enforceErr error
 }
 
-func newFakeData() *fakeData { return &fakeData{caughtUp: true} }
-
-func (d *fakeData) rec(s string) {
-	d.calls = append(d.calls, s)
-	if d.log != nil {
-		d.log.add("data:" + s)
-	}
+func newFakeData(blk *blocker) *fakeData {
+	return &fakeData{caughtUp: true, blk: blk, gate: &gateLog{}}
 }
 
-func (d *fakeData) Promote(_ context.Context, forced bool) error {
+func (d *fakeData) rec(s string) {
+	d.mu.Lock()
+	d.calls = append(d.calls, s)
+	d.mu.Unlock()
+}
+
+func (d *fakeData) Promote(ctx context.Context, forced bool) error {
+	d.rec(fmt.Sprintf("promote:%t", forced))
+	d.blk.wait("promote")
+	if !d.gate.do(ctx, "db-writable") {
+		return Permit(ctx)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.rec(fmt.Sprintf("promote:%t", forced))
 	return d.promoteErr
 }
 
-func (d *fakeData) Demote(context.Context) error {
+func (d *fakeData) Demote(ctx context.Context) error {
+	d.rec("demote")
+	d.gate.do(ctx, "db-readonly")
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.rec("demote")
 	return d.demoteErr
 }
 
 func (d *fakeData) Follow(context.Context) error {
+	d.rec("follow")
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.rec("follow")
 	return d.followErr
 }
 
@@ -227,10 +462,21 @@ func (d *fakeData) Enforce(_ context.Context, role Role) ([]string, error) {
 }
 
 func (d *fakeData) Reseed(context.Context) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.rec("reseed")
 	return nil
+}
+
+func (d *fakeData) Archive(_ context.Context, reason string) (string, error) {
+	d.rec("archive")
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return "/archive/test", d.archiveErr
+}
+
+func (d *fakeData) Probe(context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.probeErr
 }
 
 func (d *fakeData) Position(context.Context) (Position, error) {
@@ -267,25 +513,61 @@ func (d *fakeData) count(prefix string) int {
 func (d *fakeData) Calls() []string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return append([]string(nil), d.calls...)
+	return slices.Clone(d.calls)
 }
 
-// callLog orders calls across the fakes.
-type callLog struct {
-	mu    sync.Mutex
-	calls []string
+// fakeWatchdog counts the feeds.
+type fakeWatchdog struct {
+	mu        sync.Mutex
+	notified  []string
+	feeds     int
+	open      bool
+	openErr   error
+	magicSeen bool
 }
 
-func (l *callLog) add(s string) {
-	l.mu.Lock()
-	l.calls = append(l.calls, s)
-	l.mu.Unlock()
+func (w *fakeWatchdog) Notify(s string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.notified = append(w.notified, s)
+	return nil
 }
 
-func (l *callLog) all() []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return append([]string(nil), l.calls...)
+func (w *fakeWatchdog) OpenSoftdog() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.openErr != nil {
+		return w.openErr
+	}
+	w.open = true
+	return nil
+}
+
+func (w *fakeWatchdog) FeedSoftdog() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.open {
+		w.feeds++
+	}
+	return nil
+}
+
+func (w *fakeWatchdog) CloseSoftdog(clean bool) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.open, w.magicSeen = false, clean
+	return nil
+}
+
+func (w *fakeWatchdog) counts() (notify, softdog int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, n := range w.notified {
+		if n == "WATCHDOG=1" {
+			notify++
+		}
+	}
+	return notify, w.feeds
 }
 
 // ------------------------------------------------------------- node ids
@@ -296,18 +578,23 @@ var testKey = []byte("0123456789abcdef0123456789abcdef")
 func testNodes() (a, b hanode.Node) {
 	ip := netip.MustParseAddr
 	a = hanode.Node{
-		ID: hanode.A, Hostname: "core-a",
+		ID: hanode.A, Hostname: "core-a", UpstreamRID: testUpstream,
 		Management: ip("192.0.2.1"), Transit: ip("198.51.100.1"), Loopback: ip("203.0.113.1"), Link: ip("198.51.100.129"),
 		Peer: hanode.Peer{ID: hanode.B, Hostname: "core-b", Management: ip("192.0.2.2"), Transit: ip("198.51.100.2"),
 			Loopback: ip("203.0.113.2"), Link: ip("198.51.100.130")},
 	}
 	b = hanode.Node{
-		ID: hanode.B, Hostname: "core-b",
+		ID: hanode.B, Hostname: "core-b", UpstreamRID: testUpstream,
 		Management: ip("192.0.2.2"), Transit: ip("198.51.100.2"), Loopback: ip("203.0.113.2"), Link: ip("198.51.100.130"),
 		Peer: hanode.Peer{ID: hanode.A, Hostname: "core-a", Management: ip("192.0.2.1"), Transit: ip("198.51.100.1"),
 			Loopback: ip("203.0.113.1"), Link: ip("198.51.100.129")},
 	}
 	return a, b
+}
+
+func testIdentity() string {
+	a, b := testNodes()
+	return IdentityHash(testFloating, testUpstream, a.Transit, b.Transit)
 }
 
 func quietLog() *slog.Logger {
@@ -317,20 +604,30 @@ func quietLog() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+// testTimers are the production timers, but the real-time zombie wait is
+// short.
+func testTimers() Timers {
+	t := DefaultTimers()
+	t.ZombieWait = 20 * time.Millisecond
+	return t
+}
+
 // ------------------------------------------------------------------- rig
 
 // rig is one controller driven by hand with a fake clock: the test feeds
-// the peer's heartbeats and calls the loop's steps.
+// the peer's heartbeats, shapes the world, and calls the loop's steps.
 type rig struct {
-	t      *testing.T
-	c      *Controller
-	clk    *fakeClock
-	net    *fakeNetwork
-	data   *fakeData
-	dir    string
-	cfg    Config
-	chrony bool
-	cmu    sync.Mutex
+	t     *testing.T
+	c     *Controller
+	clk   *fakeClock
+	w     *world
+	net   *fakeNetwork
+	data  *fakeData
+	wd    *fakeWatchdog
+	blk   *blocker
+	sysrq atomic.Int32
+	dir   string
+	cfg   Config
 	// The simulated peer.
 	peer     hanode.Node
 	peerBoot string
@@ -360,6 +657,15 @@ func asNodeB() rigOpt {
 		a, b := testNodes()
 		c.Node, r.peer = b, a
 		c.BootID = "boot-b"
+		r.net.rid = b.Transit
+	}
+}
+
+// active is a rig resumed as the active node of term (marker, state).
+func activeAt(term uint64) rigOpt {
+	return func(r *rig, c *Config) {
+		withState(persisted{Term: term, DataTerm: term, ServedTerm: term, LastActive: true})(r, c)
+		withMarker()(r, c)
 	}
 }
 
@@ -367,28 +673,33 @@ func newRig(t *testing.T, opts ...rigOpt) *rig {
 	t.Helper()
 	dir := t.TempDir()
 	a, b := testNodes()
-	r := &rig{t: t, clk: newFakeClock(), net: newFakeNetwork("self", nil), data: newFakeData(),
-		dir: dir, chrony: true, peer: b, peerBoot: "peer-boot-1"}
+	w := newWorld()
+	blk := &blocker{}
+	r := &rig{t: t, clk: newFakeClock(), w: w, blk: blk, wd: &fakeWatchdog{},
+		data: newFakeData(blk), dir: dir, peer: b, peerBoot: "peer-boot-1"}
+	r.net = newFakeNetwork("self", a.Transit, w, nil, blk)
 	if err := os.MkdirAll(filepath.Join(dir, "open5gs"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	cfg := Config{
 		Node: a, Key: testKey,
-		Actions:       Actions{Network: r.net, Data: r.data},
-		Log:           quietLog(),
-		StateFile:     filepath.Join(dir, "state.json"),
-		StatusFile:    filepath.Join(dir, "status.json"),
-		ControlSocket: "-",
-		ActiveMarker:  filepath.Join(dir, "active"),
-		SocketGID:     -1,
-		Clock:         r.clk,
-		BootID:        "boot-a",
-		Seq:           func() uint64 { return uint64(time.Now().UnixNano()) },
-		ChronySynced: func(context.Context) (bool, error) {
-			r.cmu.Lock()
-			defer r.cmu.Unlock()
-			return r.chrony, nil
-		},
+		Actions:           Actions{Network: r.net, Data: r.data},
+		Log:               quietLog(),
+		Timers:            testTimers(),
+		StateFile:         filepath.Join(dir, "state.json"),
+		StatusFile:        filepath.Join(dir, "status.json"),
+		AuditFile:         filepath.Join(dir, "audit.log"),
+		FaultMarker:       filepath.Join(dir, "fault-exit"),
+		ControlSocket:     "-",
+		LegacyFenceFile:   "-",
+		ActiveMarker:      filepath.Join(dir, "active"),
+		SocketGID:         -1,
+		Clock:             r.clk,
+		BootID:            "boot-a",
+		Seq:               func() uint64 { return uint64(time.Now().UnixNano()) },
+		ChronySynced:      func(context.Context) (bool, error) { return true, nil },
+		Watchdog:          r.wd,
+		Sysrq:             func() error { r.sysrq.Add(1); return nil },
 		RestartCounterDir: filepath.Join(dir, "open5gs"),
 	}
 	for _, o := range opts {
@@ -399,21 +710,24 @@ func newRig(t *testing.T, opts ...rigOpt) *rig {
 		t.Fatal(err)
 	}
 	r.c, r.cfg = c, c.cfg
+	if c.Role() == RoleActive {
+		// A resumed active node holds the service in the world too.
+		r.w.set(cfg.Node.Transit, func(n *wnode) { n.cost = FloatingCost(c.Term()) })
+		r.net.set(func(n *fakeNetwork) { n.local, n.guard, n.marker = slices.Clone(testFloating), false, true })
+	}
 	return r
 }
 
-func (r *rig) setChrony(ok bool) {
-	r.cmu.Lock()
-	r.chrony = ok
-	r.cmu.Unlock()
-}
+// self and peer world entries.
+func (r *rig) selfW(f func(*wnode)) { r.w.set(r.cfg.Node.Transit, f) }
+func (r *rig) peerW(f func(*wnode)) { r.w.set(r.peer.Transit, f) }
 
-// peerHB is the simulated peer's heartbeat: a healthy standby unless mod
-// changes it.
+// peerHB is the simulated peer's heartbeat: a healthy, eligible, attached
+// standby unless mod changes it.
 func (r *rig) peerHB(mod func(*Heartbeat)) Heartbeat {
 	r.peerSeq++
-	hb := Heartbeat{Node: r.peer.ID, Boot: r.peerBoot, Seq: r.peerSeq, Role: RoleStandby,
-		OSPF: OSPF{Full: true}, Health: Health{OK: true}, Chrony: true}
+	hb := Heartbeat{Node: r.peer.ID, Boot: r.peerBoot, Seq: r.peerSeq, Role: RoleStandby, Attached: true, Eligible: true,
+		CaughtUp: true, Health: Health{OK: true, Guard: "on"}, Identity: testIdentity()}
 	if mod != nil {
 		mod(&hb)
 	}
@@ -439,14 +753,51 @@ func (r *rig) deliver(hb Heartbeat, key []byte, paths ...path) {
 	}
 }
 
-// tick is one turn: the sensors, then the decision loop.
+// settle waits (real time) until every job that is not blocked on purpose
+// has finished.
+func (r *rig) settle() {
+	r.t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		r.c.mu.Lock()
+		n := 0
+		count := func(j *job) {
+			if j != nil && !j.finished() {
+				n++
+			}
+		}
+		count(r.c.action)
+		for _, b := range r.c.bg {
+			count(b)
+		}
+		for _, z := range r.c.zombies {
+			count(z)
+		}
+		r.c.mu.Unlock()
+		if n <= r.blk.blocked() {
+			return
+		}
+		if time.Now().After(deadline) {
+			r.t.Fatalf("jobs did not settle (%d running, %d blocked)", n, r.blk.blocked())
+		}
+		time.Sleep(200 * time.Microsecond)
+	}
+}
+
+// tick is one turn: the readers, then the decision loop, then the jobs it
+// started, then the loop again to collect them.
 func (r *rig) tick() {
-	r.c.senseOnce(context.Background())
-	r.c.step(context.Background())
+	ctx := context.Background()
+	r.c.readRouting(ctx)
+	r.c.readHealth(ctx)
+	r.c.readData(ctx)
+	r.c.step()
+	r.settle()
+	r.c.step()
 }
 
 // run advances the clock by d in steps of 100 ms; before each step peer
-// (when not nil) may deliver a heartbeat (it returns false for silence).
+// (when not nil) may deliver a heartbeat.
 func (r *rig) run(d time.Duration, peer func() bool) {
 	for el := time.Duration(0); el < d; el += 100 * time.Millisecond {
 		r.clk.Advance(100 * time.Millisecond)
@@ -457,8 +808,22 @@ func (r *rig) run(d time.Duration, peer func() bool) {
 	}
 }
 
-// beats returns a peer function that sends the heartbeat mod describes,
-// on the given paths.
+// until runs like run until cond holds (false after d).
+func (r *rig) until(d time.Duration, peer func() bool, cond func() bool) bool {
+	for el := time.Duration(0); el < d; el += 100 * time.Millisecond {
+		r.clk.Advance(100 * time.Millisecond)
+		if peer != nil {
+			peer()
+		}
+		r.tick()
+		if cond() {
+			return true
+		}
+	}
+	return false
+}
+
+// beats returns a peer function that sends the heartbeat mod describes.
 func (r *rig) beats(mod func(*Heartbeat), paths ...path) func() bool {
 	return func() bool {
 		r.deliver(r.peerHB(mod), nil, paths...)
@@ -470,15 +835,30 @@ func (r *rig) wantRole(want Role) {
 	r.t.Helper()
 	if got := r.c.Role(); got != want {
 		st := r.c.Status()
-		r.t.Fatalf("role %s, want %s (last transition %+v, detail %q)", got, want, st.LastTransition, st.Detail)
+		r.t.Fatalf("role %s, want %s (last transition %+v, detail %q, not eligible %q)", got, want, st.LastTransition, st.Detail, st.NotEligible)
 	}
 }
 
-// waitAsync waits for the jobs beside the loop (reseed, follow).
-func (r *rig) waitAsync() { r.c.asyncWG.Wait() }
+func (r *rig) hasAlert(key string) bool {
+	for _, a := range r.c.Status().Alerts {
+		if a.Key == key {
+			return true
+		}
+	}
+	return false
+}
 
 func activePeer(term uint64) func(*Heartbeat) {
-	return func(h *Heartbeat) { h.Role, h.Term, h.LastActive = RoleActive, term, true }
+	return func(h *Heartbeat) {
+		h.Role, h.Term, h.DataTerm, h.ServedTerm, h.Eligible = RoleActive, term, term, term, false
+	}
+}
+
+// releasedPeer: the peer released the service in term.
+func releasedPeer(term uint64) func(*Heartbeat) {
+	return func(h *Heartbeat) {
+		h.Role, h.Term, h.DataTerm, h.ServedTerm, h.Released = RoleStandby, term, term, term, true
+	}
 }
 
 func indexOf(calls []string, s string) int {
@@ -489,5 +869,3 @@ func indexOf(calls []string, s string) int {
 	}
 	return -1
 }
-
-var errTest = errors.New("test failure")

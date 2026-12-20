@@ -5,18 +5,24 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"time"
 
 	"github.com/Easy5GCore/EasyOpen5GS/internal/hanode"
 )
 
-// Node-local files. The pair key and the fencing settings are node-local
-// copies (root only), so the controller keeps working while MariaDB is down.
+// Node-local files. The pair key is a node-local copy (root only), so the
+// controller keeps working while MariaDB is down.
 // The heartbeat port is HeartbeatPort (contract.go).
 const (
-	// StateFile holds what survives a restart: the term, the maintenance
-	// mode, whether this node was the last active one.
+	// StateFile holds what survives a restart: the terms, the data term,
+	// the maintenance mode, the peer's last values, the boot record.
 	StateFile = "/var/lib/easyopen5gs/ha/state.json"
+	// AuditFile records the forced commands (promote --force, release
+	// --force), one JSON line each.
+	AuditFile = "/var/lib/easyopen5gs/ha/audit.log"
+	// FaultMarker: see Config.FaultMarker.
+	FaultMarker = hanode.RunDir + "/fault-exit"
 	// PairKeyFile is the 32-byte heartbeat key (64 hex characters), 0600.
 	PairKeyFile = "/etc/easyopen5gs/ha/pair.key"
 	// LegacyFenceFile held the Proxmox fencing settings of an earlier
@@ -28,34 +34,76 @@ const (
 	ControlSocket = hanode.RunDir + "/control.sock"
 )
 
-// Timers are the controller's time limits. Zero fields take the defaults.
+// Timers are the controller's time limits (plan 3.4). Zero fields take the
+// defaults.
 type Timers struct {
 	// Heartbeat is the interval between heartbeats on each path.
 	Heartbeat time.Duration
-	// PeerLost: no valid heartbeat on both paths for this long = peer lost.
+	// PeerLost: no valid heartbeat on both paths for this long.
 	PeerLost time.Duration
-	// Liveness: both nodes alive, neither active, for this long = one of
-	// them promotes (rule 2c).
-	Liveness time.Duration
-	// OSPFLoss: the active demotes itself when its OSPF has not been Full
-	// for this long while the peer was Full and healthy all along.
-	OSPFLoss time.Duration
-	// UnitFail: a critical unit not active for this long counts as failing.
+	// Confirm: E, X and a trigger must hold together this long.
+	Confirm time.Duration
+	// PeerDetached: the peer not a routed holder for this long, counted
+	// while this node is attached (Gone).
+	PeerDetached time.Duration
+	// IsoDemote: an active node not attached for this long, counted while
+	// the peer is heard, attached and healthy (D3).
+	IsoDemote time.Duration
+	// StartupGraceA and StartupGraceB: how long node a and node b wait,
+	// from their own attach, for a peer unheard since the start (Idle).
+	StartupGraceA, StartupGraceB time.Duration
+	// DataGrace: how long a standby waits for replication to catch up with
+	// a peer that no longer holds before it promotes anyway (alerted).
+	DataGrace time.Duration
+	// UnitFail: a critical check failing this long counts (D4).
 	UnitFail time.Duration
-	// StartupGrace: a peer VM that is running but has not been heard since
-	// this controller started is given this long (it may still be booting)
-	// before it is fenced.
-	StartupGrace time.Duration
-	// Reconcile is the interval of the reconcile loop.
+	// FlapHold: D4 does not hand the service back to a peer that demoted
+	// for health this recently.
+	FlapHold time.Duration
+	// Liveness: both alive, neither holding, for this long: the
+	// first-ranked node promotes (Idle).
+	Liveness time.Duration
+	// OwnCostCritical: the own-LSA cost invariant failing this long is a
+	// critical check.
+	OwnCostCritical time.Duration
+	// S1Settle: a floating stub in this node's own router-LSA counts for
+	// S1 only this long after its addresses are gone.
+	S1Settle time.Duration
+	// Degraded: no eligible standby this long raises "pair degraded".
+	Degraded time.Duration
+	// MaintLong: maintenance on this long raises an alert.
+	MaintLong time.Duration
+	// Reconcile is the interval of the reconcile.
 	Reconcile time.Duration
-	// Gap: when the controller's own loop sees this much time pass between
-	// two of its ticks (a paused VM, a clock jump), it restarts its timers
-	// instead of declaring the peer lost.
-	Gap time.Duration
 	// Tick is the interval of the decision loop.
 	Tick time.Duration
-	// Sense is the interval of the OSPF, health and position readings.
-	Sense time.Duration
+	// RoutingRead and HealthRead are the readers' intervals; ReadStale is
+	// how old the last successful reading may be before it is "unknown".
+	RoutingRead, HealthRead   time.Duration
+	RoutingStale, HealthStale time.Duration
+	// ReaderAttempt: each reader must finish an attempt (good or not)
+	// this often, or the watchdogs starve.
+	ReaderAttempt time.Duration
+	// LoopStale: the decision loop must tick this often, or the watchdogs
+	// starve.
+	LoopStale time.Duration
+	// Promotion, Release and Kill are the action deadlines; past the
+	// first two the loop abandons the action for a kill, past the kill's
+	// it triggers sysrq.
+	Promotion, Release, Kill time.Duration
+	// DeadlineGrace is how far past an action's deadline the supervisor
+	// still feeds (the loop acts first).
+	DeadlineGrace time.Duration
+	// Feed is the supervisor's interval.
+	Feed time.Duration
+	// PromoteHold keeps a node FAULT after a failed promotion.
+	PromoteHold time.Duration
+	// ZombieWait is how long (real time) an action waits for the
+	// background jobs it abandoned to return before its first change.
+	ZombieWait time.Duration
+	// Gap: this much time between two ticks of the loop (a paused VM, a
+	// clock jump) restarts the timers.
+	Gap time.Duration
 	// Publish is the interval of the status file.
 	Publish time.Duration
 }
@@ -63,38 +111,60 @@ type Timers struct {
 // DefaultTimers are the production timers.
 func DefaultTimers() Timers {
 	return Timers{
-		Heartbeat:    300 * time.Millisecond,
-		PeerLost:     8 * time.Second,
-		Liveness:     15 * time.Second,
-		OSPFLoss:     45 * time.Second,
-		UnitFail:     60 * time.Second,
-		StartupGrace: 60 * time.Second,
-		Reconcile:    5 * time.Second,
-		Gap:          2 * time.Second,
-		Tick:         100 * time.Millisecond,
-		Sense:        time.Second,
-		Publish:      time.Second,
+		Heartbeat:       300 * time.Millisecond,
+		PeerLost:        3 * time.Second,
+		Confirm:         6 * time.Second,
+		PeerDetached:    30 * time.Second,
+		IsoDemote:       30 * time.Second,
+		StartupGraceA:   60 * time.Second,
+		StartupGraceB:   90 * time.Second,
+		DataGrace:       30 * time.Second,
+		UnitFail:        60 * time.Second,
+		FlapHold:        10 * time.Minute,
+		Liveness:        15 * time.Second,
+		OwnCostCritical: 30 * time.Second,
+		S1Settle:        10 * time.Second,
+		Degraded:        2 * time.Minute,
+		MaintLong:       time.Hour,
+		Reconcile:       5 * time.Second,
+		Tick:            100 * time.Millisecond,
+		RoutingRead:     time.Second,
+		HealthRead:      5 * time.Second,
+		RoutingStale:    5 * time.Second,
+		HealthStale:     20 * time.Second,
+		ReaderAttempt:   30 * time.Second,
+		LoopStale:       3 * time.Second,
+		Promotion:       90 * time.Second,
+		Release:         45 * time.Second,
+		Kill:            10 * time.Second,
+		DeadlineGrace:   3 * time.Second,
+		Feed:            time.Second,
+		ZombieWait:      5 * time.Second,
+		PromoteHold:     2 * time.Minute,
+		Gap:             2 * time.Second,
+		Publish:         time.Second,
 	}
 }
 
 func (t Timers) withDefaults() Timers {
 	d := DefaultTimers()
-	set := func(v *time.Duration, def time.Duration) {
-		if *v <= 0 {
-			*v = def
+	for _, f := range []struct{ v, def *time.Duration }{
+		{&t.Heartbeat, &d.Heartbeat}, {&t.PeerLost, &d.PeerLost}, {&t.Confirm, &d.Confirm},
+		{&t.PeerDetached, &d.PeerDetached}, {&t.IsoDemote, &d.IsoDemote},
+		{&t.StartupGraceA, &d.StartupGraceA}, {&t.StartupGraceB, &d.StartupGraceB},
+		{&t.DataGrace, &d.DataGrace}, {&t.UnitFail, &d.UnitFail}, {&t.FlapHold, &d.FlapHold},
+		{&t.Liveness, &d.Liveness}, {&t.OwnCostCritical, &d.OwnCostCritical}, {&t.S1Settle, &d.S1Settle},
+		{&t.Degraded, &d.Degraded}, {&t.MaintLong, &d.MaintLong}, {&t.Reconcile, &d.Reconcile},
+		{&t.Tick, &d.Tick}, {&t.RoutingRead, &d.RoutingRead}, {&t.HealthRead, &d.HealthRead},
+		{&t.RoutingStale, &d.RoutingStale}, {&t.HealthStale, &d.HealthStale},
+		{&t.ReaderAttempt, &d.ReaderAttempt}, {&t.LoopStale, &d.LoopStale},
+		{&t.Promotion, &d.Promotion}, {&t.Release, &d.Release}, {&t.Kill, &d.Kill},
+		{&t.DeadlineGrace, &d.DeadlineGrace}, {&t.Feed, &d.Feed}, {&t.ZombieWait, &d.ZombieWait}, {&t.PromoteHold, &d.PromoteHold}, {&t.Gap, &d.Gap}, {&t.Publish, &d.Publish},
+	} {
+		if *f.v <= 0 {
+			*f.v = *f.def
 		}
 	}
-	set(&t.Heartbeat, d.Heartbeat)
-	set(&t.PeerLost, d.PeerLost)
-	set(&t.Liveness, d.Liveness)
-	set(&t.OSPFLoss, d.OSPFLoss)
-	set(&t.UnitFail, d.UnitFail)
-	set(&t.StartupGrace, d.StartupGrace)
-	set(&t.Reconcile, d.Reconcile)
-	set(&t.Gap, d.Gap)
-	set(&t.Tick, d.Tick)
-	set(&t.Sense, d.Sense)
-	set(&t.Publish, d.Publish)
 	return t
 }
 
@@ -138,8 +208,23 @@ type Config struct {
 	// across restarts of the controller (default: CLOCK_BOOTTIME in ns).
 	Seq func() uint64
 	// ChronySynced reports whether the system clock is synchronised
-	// (default: chronyc tracking, then timedatectl).
+	// (default: chronyc tracking, then timedatectl). An alert only.
 	ChronySynced func(ctx context.Context) (bool, error)
+	// Upstream is the pair's upstream router ID (node.yaml upstream_rid):
+	// attached means the walk reaches it. Default: the node's.
+	Upstream netip.Addr
+	// Watchdog is the supervisor's outlet: the systemd unit watchdog and
+	// the softdog (default: the real ones; tests use fakes).
+	Watchdog Watchdog
+	// Sysrq reboots the host at once (a kill past its deadline; default:
+	// echo b > /proc/sysrq-trigger).
+	Sysrq func() error
+	// AuditFile records the forced commands (default AuditFile).
+	AuditFile string
+	// FaultMarker exists after the controller exited because an abandoned
+	// action did not return: the restarted controller starts FAULT and
+	// gives up anything held (default FaultMarker).
+	FaultMarker string
 	// RestartCounterDir and RestartCounterFiles (NF -> file name in the
 	// directory, or an absolute path) are the NFs' GTP-C restart counters
 	// (defaults RestartCounterDir, DefaultRestartCounterFiles; an empty
@@ -157,6 +242,15 @@ func (c *Config) fill() error {
 	}
 	if len(c.Key) != KeySize {
 		return fmt.Errorf("pair key: %d bytes, want %d", len(c.Key), KeySize)
+	}
+	if !c.Upstream.IsValid() {
+		c.Upstream = c.Node.UpstreamRID
+	}
+	if !c.Upstream.Is4() {
+		return errors.New("node identity: upstream_rid (the pair's upstream router ID) is required: the controller cannot tell attached from detached without it (ha set-upstream)")
+	}
+	if c.Upstream == c.Node.Transit || c.Upstream == c.Node.Peer.Transit {
+		return errors.New("node identity: upstream_rid is one of the pair's own router IDs")
 	}
 	if c.Actions.Network == nil || c.Actions.Data == nil {
 		return errors.New("actions: network and data are required")
@@ -198,6 +292,18 @@ func (c *Config) fill() error {
 	}
 	if c.ChronySynced == nil {
 		c.ChronySynced = ChronySynced
+	}
+	if c.Watchdog == nil {
+		c.Watchdog = &systemWatchdog{}
+	}
+	if c.Sysrq == nil {
+		c.Sysrq = sysrqReboot
+	}
+	if c.AuditFile == "" {
+		c.AuditFile = AuditFile
+	}
+	if c.FaultMarker == "" {
+		c.FaultMarker = FaultMarker
 	}
 	if c.RestartCounterDir == "" {
 		c.RestartCounterDir = RestartCounterDir

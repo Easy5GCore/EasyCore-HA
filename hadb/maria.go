@@ -95,7 +95,7 @@ func (db *DB) mariaFollow(ctx context.Context) error {
 		return err
 	}
 	if !st.ok {
-		return fmt.Errorf("replication is not configured: %w", ErrNeedsReseed)
+		return db.mariaRejoin(ctx)
 	}
 	if st.masterHost != db.node.Peer.Link.String() {
 		return fmt.Errorf("replicates from %q, not the peer: %w", st.masterHost, ErrNeedsReseed)
@@ -121,6 +121,74 @@ func (db *DB) mariaFollow(ctx context.Context) error {
 		return fmt.Errorf("the peer cannot serve this position (%s): %w", st.lastIOError, ErrNeedsReseed)
 	}
 	return fmt.Errorf("replication is not running (io=%t sql=%t): %s", st.io, st.sql, strings.TrimSpace(st.lastIOError+" "+st.lastSQLEr))
+}
+
+// mariaRejoin (standby without replication: a node that released, or was
+// the active before a failover) replicates from the active peer from where
+// its own data ends, if that is a prefix of the peer's history. Errant
+// transactions (written here, never on the peer: a failover lost them) mean
+// a re-seed; so does a position the peer cannot serve.
+func (db *DB) mariaRejoin(ctx context.Context) error {
+	admin, err := db.secret(ctx, SecretAdmin)
+	if err != nil {
+		return err
+	}
+	repl, err := db.secret(ctx, SecretRepl)
+	if err != nil {
+		return err
+	}
+	peer, err := db.d.Peer(ctx, admin)
+	if err != nil {
+		return err
+	}
+	defer peer.Close()
+	state := func(s SQL) (string, error) {
+		rows, err := s.Query(ctx, "SELECT @@global.gtid_binlog_state AS st")
+		if err != nil {
+			return "", err
+		}
+		if len(rows) != 1 {
+			return "", errors.New("gtid_binlog_state: no answer")
+		}
+		return rows[0]["st"], nil
+	}
+	mine, err := state(db.d.Local)
+	if err != nil {
+		return err
+	}
+	theirs, err := state(peer)
+	if err != nil {
+		return fmt.Errorf("peer: %w", err)
+	}
+	bad, err := ErrantGTIDs(mine, theirs)
+	if err != nil {
+		return err
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("this node has transactions the active node never had (%s): %w", strings.Join(bad, ","), ErrNeedsReseed)
+	}
+	change := fmt.Sprintf("CHANGE MASTER TO MASTER_HOST=%s, MASTER_PORT=%d, MASTER_USER=%s, MASTER_PASSWORD=%s, MASTER_USE_GTID=current_pos, MASTER_CONNECT_RETRY=5",
+		sqlQuote(db.node.Peer.Link.String()), MariaDBPort, sqlQuote(ReplUser), sqlQuote(repl))
+	if err := db.d.Local.Exec(ctx, change, "START REPLICA"); err != nil {
+		return err
+	}
+	var last replicaStatus
+	ok, err := db.poll(ctx, rejoinWait, func() (bool, error) {
+		st, err := db.replicaStatus(ctx, db.d.Local)
+		last = st
+		return st.ok && ((st.io && st.sql) || st.ioErrno == "1236"), err
+	})
+	if err != nil {
+		return err
+	}
+	switch {
+	case ok && last.ioErrno == "1236":
+		return fmt.Errorf("the peer cannot serve this node's position (%s): %w", last.lastIOError, ErrNeedsReseed)
+	case !ok:
+		return fmt.Errorf("replication from the peer did not start: %s", strings.TrimSpace(last.lastIOError+" "+last.lastSQLEr))
+	}
+	db.log.Info("MariaDB replicates from the active peer again (rejoined from its own position)")
+	return nil
 }
 
 // mariaReseed streams a consistent dump of the app database into the peer and

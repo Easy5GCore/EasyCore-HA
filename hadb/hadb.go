@@ -98,6 +98,12 @@ type Host interface {
 	RemoveAll(path string) error
 	// MkdirLike creates dir with the owner and mode of like.
 	MkdirLike(dir, like string) error
+	// MkdirAll creates dir (0700) and its parents.
+	MkdirAll(dir string) error
+	// ToFile runs cmd with its stdout written to path (0600).
+	ToFile(ctx context.Context, cmd Command, path string) error
+	// List returns the names in dir.
+	List(dir string) ([]string, error)
 }
 
 // SecretStore is the product's encrypted secret store (secretstore.Store
@@ -125,6 +131,8 @@ type Deps struct {
 	Sleep func(ctx context.Context, d time.Duration)
 	// MongoDBPath is mongod's dbPath (/var/lib/mongodb when "").
 	MongoDBPath string
+	// Now is the clock (time.Now when nil).
+	Now func() time.Time
 }
 
 // DB is this node's database role manager. It implements ha.Data.
@@ -144,6 +152,11 @@ const (
 	waitPrimary  = 30
 	waitReplica  = 30
 	gtidWaitSecs = 30
+	// peerWait: a graceful promotion waits this long for the released
+	// peer's mongod before it reconfigures the set alone.
+	peerWait = 10
+	// rejoinWait: a released node's replication must run within this.
+	rejoinWait = 10
 )
 
 // New returns the database role manager of node.
@@ -171,6 +184,9 @@ func New(node hanode.Node, d Deps) *DB {
 	}
 	if d.MongoDBPath == "" {
 		d.MongoDBPath = "/var/lib/mongodb"
+	}
+	if d.Now == nil {
+		d.Now = time.Now
 	}
 	return &DB{node: node, d: d, log: d.Log}
 }
@@ -255,11 +271,11 @@ func (db *DB) Position(ctx context.Context) (ha.Position, error) {
 	if err != nil {
 		return ha.Position{}, fmt.Errorf("mariadb: %w", err)
 	}
-	t, err := db.mongoOptime(ctx)
+	o, err := db.mongoOptime(ctx)
 	if err != nil {
 		return ha.Position{}, fmt.Errorf("mongodb: %w", err)
 	}
-	return ha.Position{MariaDB: m, Mongo: t}, nil
+	return ha.Position{MariaDB: m, Mongo: o.at, MongoInc: o.inc, MongoTerm: o.term}, nil
 }
 
 // CaughtUp reports whether this node has applied everything up to peer.
@@ -275,11 +291,11 @@ func (db *DB) CaughtUp(ctx context.Context, peer ha.Position) (bool, error) {
 		}
 	}
 	if !peer.Mongo.IsZero() {
-		t, err := db.mongoOptime(ctx)
+		o, err := db.mongoOptime(ctx)
 		if err != nil {
 			return false, fmt.Errorf("mongodb: %w", err)
 		}
-		if t.Before(peer.Mongo) {
+		if o.before(optime{at: peer.Mongo, inc: peer.MongoInc, term: peer.MongoTerm}) {
 			return false, nil
 		}
 	}

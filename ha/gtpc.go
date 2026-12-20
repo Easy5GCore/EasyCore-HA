@@ -1,6 +1,7 @@
 package ha
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,11 +39,13 @@ func DefaultRestartCounterFiles() map[string]string {
 	}
 }
 
-// nextRestartCounter is the value a promotion writes: the peer's last
-// reported value + step, or this node's own + step when the peer never
-// reported one; ok=false (leave the file alone) when neither is known.
+// nextRestartCounter is the value a promotion writes (plan 5.7, D18):
+// max(own, the peer's last reported value, persisted across restarts) +
+// step, modulo 256; ok=false (leave the file alone) when neither is known.
 func nextRestartCounter(peer, own *uint8) (uint8, bool) {
 	switch {
+	case peer != nil && own != nil:
+		return uint8((int(max(*peer, *own)) + RestartCounterStep) % 256), true
 	case peer != nil:
 		return uint8((int(*peer) + RestartCounterStep) % 256), true
 	case own != nil:
@@ -103,12 +106,9 @@ func (c *Controller) readRestartCounters() map[string]uint8 {
 // node's own), so the peers of the new active see a restart. It returns a
 // summary for the transition's reason ("" when nothing was written). A
 // write failure is logged and reported, never a reason to stop promoting.
-func (c *Controller) bumpRestartCounters() string {
+func (c *Controller) bumpRestartCounters(ctx context.Context) string {
 	c.mu.Lock()
-	peer := make(map[string]uint8, len(c.peer.restart))
-	for nf, v := range c.peer.restart {
-		peer[nf] = v
-	}
+	peer := cloneCounters(c.st.PeerRestart)
 	c.mu.Unlock()
 	var done []string
 	for _, nf := range c.restartCounterNFs() {
@@ -125,6 +125,9 @@ func (c *Controller) bumpRestartCounters() string {
 		from := "own"
 		if pv != nil {
 			from = "peer"
+		}
+		if err := Permit(ctx); err != nil {
+			return "GTP-C restart counters not set: " + err.Error()
 		}
 		if err := writeRestartCounter(path, v); err != nil {
 			c.log.Error("setting the GTP-C restart counter", "nf", nf, "file", path, "err", err)

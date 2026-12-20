@@ -21,6 +21,12 @@ import (
 //	GET  /status       -> Status
 //	POST /switchover   -> {"accepted": bool, "reason": string} (active node only)
 //	POST /maintenance  {"on": bool} -> Status
+//	POST /promote      {"force": true, "override_routing": bool, "confirm": string} (root only)
+//	POST /release      {"force": true} (root only)
+//
+// The forced commands are the CLI's (easyopen5gs-agent ha promote --force,
+// ha release --force), never the API's: only root may send them, and each
+// is recorded in the audit file.
 
 // SwitchoverResult is the result of POST /switchover.
 type SwitchoverResult struct {
@@ -78,6 +84,22 @@ func (c *Controller) serveControl(ctx context.Context, l net.Listener) {
 		}
 		writeJSON(w, http.StatusOK, resp.status)
 	})
+	mux.HandleFunc("POST /promote", func(w http.ResponseWriter, r *http.Request) {
+		var body ForceRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || !body.Force {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": `want {"force": true}`})
+			return
+		}
+		c.forced(w, r, "promote", body)
+	})
+	mux.HandleFunc("POST /release", func(w http.ResponseWriter, r *http.Request) {
+		var body ForceRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || !body.Force {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": `want {"force": true}`})
+			return
+		}
+		c.forced(w, r, "release", body)
+	})
 	srv := &http.Server{
 		Handler:           c.authorize(mux),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -111,6 +133,21 @@ func (c *Controller) authorize(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// forced runs a forced command for root only.
+func (c *Controller) forced(w http.ResponseWriter, r *http.Request, kind string, body ForceRequest) {
+	uid, ok := r.Context().Value(peerCredKey{}).(uint32)
+	if !ok || uid != 0 {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forced commands are root's (the CLI), not the API's"})
+		return
+	}
+	resp, err := c.request(r.Context(), request{kind: kind, force: &forceRequest{ForceRequest: body, kind: kind, uid: uid}})
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, SwitchoverResult{Reason: err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, SwitchoverResult{Accepted: resp.Accepted, Reason: resp.Reason})
 }
 
 func peerUID(conn net.Conn) (uint32, bool) {

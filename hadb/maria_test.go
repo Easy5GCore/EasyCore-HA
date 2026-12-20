@@ -78,7 +78,7 @@ func TestMariaFollow(t *testing.T) {
 		start  bool
 	}{
 		{name: "healthy", rows: []Row{replicaRow("Yes", "Yes", "192.0.2.1", "")}},
-		{name: "not configured", reseed: true, err: true},
+		{name: "not configured, errant", rows: []Row{}, reseed: true, err: true},
 		{name: "other master", rows: []Row{replicaRow("Yes", "Yes", "198.51.100.9", "")}, reseed: true, err: true},
 		{name: "sql thread failed", rows: []Row{{"Slave_IO_Running": "Yes", "Slave_SQL_Running": "No", "Master_Host": "192.0.2.1", "Last_SQL_Error": "dup key"}}, reseed: true, err: true},
 		{name: "io stopped then starts", rows: []Row{replicaRow("No", "Yes", "192.0.2.1", "")}, after: []Row{replicaRow("Yes", "Yes", "192.0.2.1", "")}, start: true},
@@ -91,6 +91,8 @@ func TestMariaFollow(t *testing.T) {
 			if c.rows != nil {
 				r.local.answers["SHOW REPLICA STATUS"] = append(c.rows, c.after...)
 			}
+			r.local.answers["SELECT @@global.gtid_binlog_state"] = []Row{{"st": "0-1-100,0-2-160"}}
+			r.peer.answers["SELECT @@global.gtid_binlog_state"] = []Row{{"st": "0-1-100,0-2-150"}}
 			err := r.db.mariaFollow(ctx)
 			if (err != nil) != c.err {
 				t.Fatalf("err=%v", err)
@@ -105,6 +107,65 @@ func TestMariaFollow(t *testing.T) {
 				t.Errorf("a standby is read-only first: %q", r.local.log)
 			}
 		})
+	}
+}
+
+// A node without replication (it released, or was the active before a
+// failover) rejoins from its own position when that is a prefix of the
+// active node's history; errant transactions or a position the peer cannot
+// serve mean a re-seed.
+func TestMariaRejoin(t *testing.T) {
+	for _, c := range []struct {
+		name, mine string
+		after      Row
+		reseed     bool
+		err        bool
+		change     bool
+	}{
+		{name: "released cleanly", mine: "0-1-100,0-2-140", after: replicaRow("Yes", "Yes", "192.0.2.1", ""), change: true},
+		{name: "lost transactions after a failover", mine: "0-1-104", reseed: true, err: true},
+		{name: "position not served", mine: "0-1-100", after: Row{"Slave_IO_Running": "No", "Slave_SQL_Running": "Yes", "Master_Host": "192.0.2.1", "Last_IO_Errno": "1236"},
+			reseed: true, err: true, change: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t, hanode.B)
+			if c.after != nil {
+				r.local.answers["SHOW REPLICA STATUS"] = []Row{c.after}
+			}
+			r.local.answers["SELECT @@global.gtid_binlog_state"] = []Row{{"st": c.mine}}
+			r.peer.answers["SELECT @@global.gtid_binlog_state"] = []Row{{"st": "0-1-100,0-2-150"}}
+			err := r.db.mariaRejoin(ctx)
+			if (err != nil) != c.err || errors.Is(err, ErrNeedsReseed) != c.reseed {
+				t.Fatalf("err = %v", err)
+			}
+			changed := strings.Contains(strings.Join(r.local.log, "|"), "MASTER_USE_GTID=current_pos")
+			if changed != c.change {
+				t.Fatalf("CHANGE MASTER %t: %q", changed, r.local.log)
+			}
+			if !r.peer.closed {
+				t.Error("the peer connection was left open")
+			}
+		})
+	}
+}
+
+func TestErrantGTIDs(t *testing.T) {
+	for _, c := range []struct {
+		mine, peer string
+		want       string
+	}{
+		{"0-1-100", "0-1-100,0-2-150", ""},
+		{"0-1-104", "0-1-100,0-2-150", "0-1-104"},
+		{"0-1-100,1-1-7", "0-1-100", "1-1-7"},
+		{"", "0-1-1", ""},
+	} {
+		got, err := ErrantGTIDs(c.mine, c.peer)
+		if err != nil || strings.Join(got, ",") != c.want {
+			t.Errorf("%q vs %q: %v %v, want %q", c.mine, c.peer, got, err, c.want)
+		}
+	}
+	if _, err := ErrantGTIDs("x", ""); err == nil {
+		t.Error("garbage accepted")
 	}
 }
 
@@ -209,7 +270,7 @@ func TestCaughtUpAndPosition(t *testing.T) {
 		return statusReply(2, 1000, nil), nil
 	}
 	p, err := r.db.Position(ctx)
-	if err != nil || p.MariaDB != "0-1-100" || p.Mongo.Unix() != 1000 {
+	if err != nil || p.MariaDB != "0-1-100" || p.Mongo.Unix() != 1000 || p.MongoInc != 1 || p.MongoTerm != 3 {
 		t.Fatalf("%+v %v", p, err)
 	}
 	for _, c := range []struct {
@@ -219,6 +280,9 @@ func TestCaughtUpAndPosition(t *testing.T) {
 		{ha.Position{MariaDB: "0-1-100", Mongo: p.Mongo}, true},
 		{ha.Position{MariaDB: "0-1-101", Mongo: p.Mongo}, false},
 		{ha.Position{MariaDB: "0-1-100", Mongo: p.Mongo.Add(1e9)}, false},
+		{ha.Position{MariaDB: "0-1-100", Mongo: p.Mongo, MongoInc: 2, MongoTerm: 3}, false},
+		{ha.Position{MariaDB: "0-1-100", Mongo: p.Mongo.Add(5e9), MongoTerm: 2}, true}, // an older term
+		{ha.Position{MariaDB: "0-1-100", Mongo: p.Mongo.Add(-5e9), MongoTerm: 4}, false},
 		{ha.Position{}, true},
 	} {
 		got, err := r.db.CaughtUp(ctx, c.peer)

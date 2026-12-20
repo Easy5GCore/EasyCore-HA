@@ -21,7 +21,7 @@ const (
 func statusReply(myState int, secs uint32, members []bson.M) bson.M {
 	return bson.M{
 		"set": "rs0", "myState": int32(myState),
-		"optimes": bson.M{"appliedOpTime": bson.M{"ts": bson.Timestamp{T: secs, I: 1}}},
+		"optimes": bson.M{"appliedOpTime": bson.M{"ts": bson.Timestamp{T: secs, I: 1}, "t": int64(3)}},
 		"members": toA(members),
 	}
 }
@@ -183,19 +183,40 @@ func TestMongoPromoteGracefulPeerAlreadyDemoted(t *testing.T) {
 	}
 }
 
+// The released peer's mongod does not answer for 10 s: the set is
+// reconfigured to this node alone (it takes no writes: the peer holds
+// nothing).
 func TestMongoPromoteGracefulPeerAway(t *testing.T) {
 	r := newRig(t, hanode.B)
+	writable := false
 	r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
 		if addr == hostA {
 			return nil, errors.New("no route")
 		}
-		if name == "hello" {
-			return bson.M{"isWritablePrimary": false}, nil
+		switch name {
+		case "hello":
+			return bson.M{"isWritablePrimary": writable}, nil
+		case "replSetReconfig":
+			writable = true
+			return bson.M{"ok": 1}, nil
 		}
 		return cfgReply(3, member(0, hostA, 1), member(1, hostB, 0)), nil
 	}
-	if err := r.db.mongoPromote(ctx, false); err == nil {
-		t.Fatal("graceful promotion without the peer must fail; the controller uses forced")
+	if err := r.db.mongoPromote(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	c, cfg := lastReconfig(t, r.mongo)
+	if !isForce(c) || len(asList(cfg["members"])) != 1 {
+		t.Fatalf("want a forced reconfig to this node alone: %v", cfg)
+	}
+	tries := 0
+	for _, c := range r.mongo.calls {
+		if c.addr == hostA {
+			tries++
+		}
+	}
+	if tries != peerWait {
+		t.Fatalf("asked the peer %d times, want %d (10 s)", tries, peerWait)
 	}
 }
 
@@ -247,24 +268,22 @@ func TestMongoFollow(t *testing.T) {
 		serr   error
 		peer   bson.M
 		peerEr error
-		wipe   bool
 		reseed bool
 		fail   bool
 	}{
 		{name: "healthy", status: sec(hostA), peer: peerPrimary},
 		{name: "uninitialised", serr: &CommandError{Code: 94}, reseed: true, fail: true},
-		{name: "removed", serr: &CommandError{Code: 93}, peer: peerPrimary, wipe: true, reseed: true, fail: true},
+		{name: "removed", serr: &CommandError{Code: 93}, peer: peerPrimary, reseed: true, fail: true},
 		{name: "removed, peer away", serr: &CommandError{Code: 93}, peerEr: errors.New("no route"), fail: true},
-		{name: "own primary", status: statusReply(1, 10, []bson.M{{"name": hostB, "state": int32(1)}}), peer: peerPrimary, wipe: true, reseed: true, fail: true},
+		{name: "own primary", status: statusReply(1, 10, []bson.M{{"name": hostB, "state": int32(1)}}), peer: peerPrimary, reseed: true, fail: true},
 		{name: "own primary, peer away", status: statusReply(1, 10, nil), peerEr: errors.New("no route"), fail: true},
 		{name: "no primary", status: sec(""), fail: true},
-		{name: "fatal", status: statusReply(4, 10, nil), peer: peerPrimary, wipe: true, reseed: true, fail: true},
-		{name: "other primary", status: sec("198.51.100.7:27017"), peer: peerPrimary, wipe: true, reseed: true, fail: true},
+		{name: "fatal", status: statusReply(4, 10, nil), peer: peerPrimary, reseed: true, fail: true},
+		{name: "other primary", status: sec("198.51.100.7:27017"), peer: peerPrimary, reseed: true, fail: true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			r := newRig(t, hanode.B)
-			r.host.exist[r.db.d.MongoDBPath+".old"] = true
 			r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
 				switch {
 				case name == "replSetGetStatus":
@@ -280,21 +299,76 @@ func TestMongoFollow(t *testing.T) {
 			if (err != nil) != c.fail || errors.Is(err, ErrNeedsReseed) != c.reseed {
 				t.Fatalf("err = %v", err)
 			}
-			wiped := has(r.host.log, "systemctl stop mongod.service")
-			if wiped != c.wipe {
-				t.Fatalf("wiped = %t", wiped)
-			}
-			if wiped {
-				want := []string{
-					"systemctl stop mongod.service", "remove /var/lib/mongodb.old",
-					"rename /var/lib/mongodb /var/lib/mongodb.old", "mkdir /var/lib/mongodb like /var/lib/mongodb.old",
-					"systemctl start mongod.service",
-				}
-				if strings.Join(r.host.log, "|") != strings.Join(want, "|") {
-					t.Errorf("wipe sequence %q", r.host.log)
-				}
+			// Follow never sets data aside: the controller archives first.
+			if len(r.host.log) != 0 {
+				t.Fatalf("follow touched the host: %q", r.host.log)
 			}
 		})
+	}
+}
+
+// Archive: the dump, then MongoDB's data directory moved into the archive
+// (only with the peer the writable primary), the oldest archives pruned.
+func TestArchive(t *testing.T) {
+	r := newRig(t, hanode.B)
+	peerPrimary := true
+	r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+		if name == "hello" && addr == hostA {
+			return bson.M{"isWritablePrimary": peerPrimary, "setName": "rs0"}, nil
+		}
+		return bson.M{"ok": 1}, nil
+	}
+	r.host.listed = []string{"20250101T000000Z", "20250201T000000Z", "20250301T000000Z", "20260102T030405Z"}
+	dir, err := r.db.Archive(ctx, "follow failed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := ArchiveDir + "/20260102T030405Z"
+	if dir != want {
+		t.Fatalf("dir %q", dir)
+	}
+	steps := []string{
+		"mkdirall " + want, "write " + want + "/REASON", "tofile mariadb-dump > " + want + "/mariadb.sql",
+		"systemctl stop mongod.service", "rename /var/lib/mongodb " + want + "/mongodb",
+		"mkdir /var/lib/mongodb like " + want + "/mongodb", "systemctl start mongod.service",
+		"remove " + ArchiveDir + "/20250101T000000Z",
+	}
+	if strings.Join(r.host.log, "|") != strings.Join(steps, "|") {
+		t.Fatalf("steps:\n%q\nwant\n%q", r.host.log, steps)
+	}
+	// Not with the only good copy at stake.
+	r2 := newRig(t, hanode.B)
+	peerPrimary = false
+	r2.mongo.handle = r.mongo.handle
+	if _, err := r2.db.Archive(ctx, "x"); err == nil || len(r2.host.log) != 0 {
+		t.Fatalf("archived without a writable peer: %v %q", err, r2.host.log)
+	}
+	// A failed dump: nothing moved.
+	r3 := newRig(t, hanode.B)
+	peerPrimary = true
+	r3.mongo.handle = r.mongo.handle
+	r3.host.toFileErr = errors.New("disk full")
+	if _, err := r3.db.Archive(ctx, "x"); err == nil || has(r3.host.log, "systemctl stop mongod.service") {
+		t.Fatalf("a failed dump went on: %v %q", err, r3.host.log)
+	}
+}
+
+func TestProbe(t *testing.T) {
+	r := newRig(t, hanode.A)
+	r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+		return bson.M{"ok": 1, "n": int32(1)}, nil
+	}
+	if err := r.db.Probe(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(r.local.log, "|"), "REPLACE INTO easyopen5gs.ha_probe") || r.mongo.calls[0].name != "update" {
+		t.Fatalf("probe: %q %v", r.local.log, r.mongo.names())
+	}
+	r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+		return bson.M{"ok": 1, "writeErrors": bson.A{bson.M{"errmsg": "not primary"}}}, nil
+	}
+	if err := r.db.Probe(ctx); err == nil {
+		t.Fatal("a write error passed the probe")
 	}
 }
 

@@ -9,21 +9,25 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/Easy5GCore/EasyOpen5GS/internal/hanode"
 )
 
 // Controller decides this node's role in the pair and drives Actions.
 //
-// Goroutines: one receiver per heartbeat path, a sender, a sensor loop
-// (OSPF, health, replication position, clock sync), a pulse (detects a
-// stalled process), the status publisher, the control socket and the
-// decision loop. Only the decision loop changes the role; every Actions call
-// that changes the host is made from it (Reseed and Follow run beside it,
-// one at a time each).
+// Goroutines: one receiver per heartbeat path, a sender, three readers
+// (routing every second, health every 5 s, data position every second),
+// the supervisor (watchdogs), the status publisher, the state saver, the
+// control socket and the decision loop. Only the decision loop changes the
+// role. It never waits on the host: promotions, releases, kills, reconciles
+// and replication jobs run in their own goroutines (actions.go), each with
+// a token for the gate, and the loop enforces their deadlines.
 type Controller struct {
 	cfg   Config
 	log   *slog.Logger
@@ -31,50 +35,80 @@ type Controller struct {
 	clock Clock
 	start time.Time
 	paths [numPaths]*hbPath
+	isB   bool
 
-	kick chan struct{}
-	reqs chan request
-
-	asyncMu sync.Mutex
-	asyncWG sync.WaitGroup
-	running map[string]context.CancelFunc
+	kick   chan struct{}
+	reqs   chan request
+	saveCh chan struct{}
+	saveMu sync.Mutex
+	fatal  chan error
+	jobsWG sync.WaitGroup
 
 	mu sync.Mutex
+	// async: Run started the saver (saves leave the loop).
+	async bool
 	// This node.
 	role       Role
 	st         persisted
-	cost       int
-	released   bool // the last demotion was clean (published to the peer)
-	unclean    bool // a demotion failed: this node may still hold the service
-	dataClean  bool // the databases were demoted since this controller started
-	ospfFault  bool // self-demoted on OSPF loss; clears when OSPF is Full again
-	promFault  string
-	promFaultT time.Time
 	detail     string
 	transition Transition
-	sense      sensed
-	// Timers (monotonic readings of the clock).
-	lastPulse     time.Time
-	lastReconcile time.Time
-	ospfBadSince  time.Time
-	peerGoodSince time.Time
-	noActiveSince time.Time
-	seedReqAt     time.Time // the last re-seed this node asked for
-	dualActive    bool
+	// released: this node gave the service up and holds nothing (sent to
+	// the peer); pendingRelease: a kill finished, released once the
+	// databases are read-only.
+	released, pendingRelease bool
+	// dataClean: the databases were made read-only since this controller
+	// started (or it never held them).
+	dataClean bool
+	// unclean: a demotion's cleanup failed; retried by the reconcile.
+	unclean string
+	// sticky is a fault that holds until its own condition clears
+	// (an abandoned action until a clean reconcile; the reboot-loop guard).
+	sticky     string
+	stickyTill time.Time
+	exitFault  bool // started after a fault exit
+	// Readings (readers.go).
+	rd   routingReading
+	hd   healthReading
+	data dataReading
 	// The peer.
 	peer peerState
-	// Log de-duplication: the last message logged per key.
+	// Decision state (rules.go).
+	eligible, xNow, attachedNow bool
+	notEligible                 string
+	trigger                     string
+	confirmSince                time.Time
+	lastTick                    time.Time
+	gapAt                       time.Time
+	actionEndAt                 time.Time
+	attachSince                 time.Time
+	activeDetachedSince         time.Time
+	notRoutedFor, isoFor        time.Duration
+	idleSince                   time.Time
+	goneSince                   time.Time
+	ownCostBadSince             time.Time
+	routingUnknownSince         time.Time
+	healthUnknownSince          time.Time
+	probeBadSince               time.Time
+	addrsGoneAt                 time.Time
+	s1Last                      time.Time
+	s1Count                     int
+	degradedSince               time.Time
+	lastReconcile               time.Time
+	seedReqAt                   time.Time
+	ident                       string
+	// Jobs (actions.go).
+	action  *job
+	bg      map[string]*job
+	zombies []*job
+	sysrqAt time.Time
+	// Supervisor (supervisor.go).
+	wd       WatchdogStatus
+	softdog  bool // armed
+	held     bool // the reboot-loop guard holds
+	heldTill time.Time
+	// Alerts (alerts.go) and log de-duplication.
+	alerts map[string]*alertState
 	logged map[string]string
-}
-
-type sensed struct {
-	ok       bool // a first full reading was taken
-	ospf     OSPF
-	health   Health
-	pos      Position
-	chrony   bool
-	chronyAt time.Time
-	restart  map[string]uint8 // GTP-C restart counters by NF
 }
 
 type peerState struct {
@@ -85,15 +119,20 @@ type peerState struct {
 	badMAC   time.Time // last datagram from the peer's address with a bad MAC
 	badAt    time.Time // last authenticated heartbeat that made no sense
 	badWhy   string
+	protoAt  time.Time // last authenticated heartbeat of another protocol version
+	protoWhy string
 	replay   [numPaths]replayGuard
-	retired  map[string]bool  // boot ids the peer has left behind
-	lost     bool             // declared lost (logged once)
-	restart  map[string]uint8 // the last GTP-C restart counter the peer reported, by NF
+	retired  map[string]bool // boot ids the peer has left behind
+	lost     bool            // declared lost (logged once)
+	// holding is the belief that the peer holds the service: its last
+	// heard role, or seen as a routed holder in this node's walk.
+	holding bool
 }
 
 type request struct {
-	kind  string // "switchover", "maintenance"
+	kind  string // "switchover", "maintenance", "promote", "release"
 	on    bool
+	force *forceRequest
 	reply chan response
 }
 
@@ -105,7 +144,9 @@ type response struct {
 
 // New prepares a controller: it reads the persisted state and, when this
 // node's active marker exists (a restart of the controller on the active
-// node), resumes as active; otherwise it starts as standby.
+// node), resumes as active; otherwise it starts as standby. After a fault
+// exit (an abandoned action that did not return) it starts FAULT and gives
+// up anything held, whatever the marker says.
 func New(cfg Config) (*Controller, error) {
 	if err := cfg.fill(); err != nil {
 		return nil, err
@@ -115,39 +156,46 @@ func New(cfg Config) (*Controller, error) {
 		return nil, fmt.Errorf("state: %w", err)
 	}
 	c := &Controller{
-		cfg:     cfg,
-		log:     cfg.Log.With("component", "ha", "node", string(cfg.Node.ID)),
-		act:     cfg.Actions,
-		clock:   cfg.Clock,
-		kick:    make(chan struct{}, 1),
-		reqs:    make(chan request),
-		running: map[string]context.CancelFunc{},
-		st:      st,
-		role:    RoleStandby,
-		cost:    CostNormal,
-		logged:  map[string]string{},
+		cfg:       cfg,
+		log:       cfg.Log.With("component", "ha", "node", string(cfg.Node.ID)),
+		act:       cfg.Actions,
+		clock:     cfg.Clock,
+		isB:       cfg.Node.ID == hanode.B,
+		kick:      make(chan struct{}, 1),
+		reqs:      make(chan request),
+		saveCh:    make(chan struct{}, 1),
+		fatal:     make(chan error, 1),
+		st:        st,
+		role:      RoleStandby,
+		dataClean: true,
+		bg:        map[string]*job{},
+		alerts:    map[string]*alertState{},
+		logged:    map[string]string{},
 	}
 	c.start = c.clock.Now()
-	c.lastPulse = c.start
+	c.lastTick = c.start
+	c.rd.attemptAt, c.hd.attemptAt = c.start, c.start
 	c.peer.baseline = c.start
 	c.peer.retired = map[string]bool{}
-	if _, err := os.Stat(cfg.ActiveMarker); err == nil {
+	_, markerErr := os.Stat(cfg.ActiveMarker)
+	_, faultErr := os.Stat(cfg.FaultMarker)
+	switch {
+	case faultErr == nil:
+		c.role = RoleFault
+		c.exitFault = true
+		c.dataClean = false
+		c.sticky = "the controller exited because an abandoned action did not return; giving up anything held"
+		c.transition = Transition{From: RoleStandby, To: RoleFault, At: wall(c.start), Reason: c.sticky}
+	case markerErr == nil:
 		// The controller restarted on the active node: /run survived, so
 		// the node still holds the service. Resume instead of undoing it.
 		c.role = RoleActive
-		c.cost = st.Cost
-		if c.cost == 0 {
-			c.cost = CostPromoted
-		}
-		c.dataClean = true
-		c.transition = Transition{From: RoleStandby, To: RoleActive, At: c.start, Reason: "controller restarted on the active node"}
-		if c.st.NeedReseed == 0 {
-			// The primary: once a standby again, it needs a re-seed.
-			c.st.NeedReseed = max(c.st.Term, 1)
-			c.saveLocked()
-		}
-	} else {
-		c.transition = Transition{To: RoleStandby, At: c.start, Reason: "started"}
+		c.transition = Transition{From: RoleStandby, To: RoleActive, At: wall(c.start), Reason: "controller restarted on the active node"}
+	default:
+		c.transition = Transition{To: RoleStandby, At: wall(c.start), Reason: "started"}
+		// A standby whose databases may be writable (it was active in an
+		// earlier boot): demoted at the first reconcile.
+		c.dataClean = false
 	}
 	n := cfg.Node
 	c.paths[pathLink] = &hbPath{id: pathLink, local: netip.AddrPortFrom(n.Link, uint16(cfg.Port)), peer: netip.AddrPortFrom(n.Peer.Link, uint16(cfg.Port))}
@@ -155,15 +203,25 @@ func New(cfg Config) (*Controller, error) {
 	return c, nil
 }
 
+// errFatal ends Run with an error so that systemd restarts the controller.
+var errFatal = errors.New("ha controller: fatal")
+
 // Run runs the controller until ctx is done. Stopping it changes nothing on
-// the host: the role stays as it is (an active node keeps serving).
+// the host: the role stays as it is (an active node keeps serving). It
+// returns an error when the controller must be restarted fail-closed.
 func (c *Controller) Run(ctx context.Context) error {
 	if err := c.prepareRunDir(); err != nil {
 		return err
 	}
 	c.removeLegacyFence()
+	c.mu.Lock()
+	c.async = true
+	c.mu.Unlock()
+	c.bootGuard()
 	c.log.Info("HA controller starting", "role", c.Role(), "term", c.Term(), "port", c.cfg.Port,
-		"link", c.paths[pathLink].local.String(), "management", c.paths[pathMgmt].local.String())
+		"link", c.paths[pathLink].local.String(), "management", c.paths[pathMgmt].local.String(), "upstream", c.cfg.Upstream.String())
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var wg sync.WaitGroup
 	gos := func(f func(context.Context)) {
 		wg.Add(1)
@@ -173,9 +231,12 @@ func (c *Controller) Run(ctx context.Context) error {
 		gos(func(ctx context.Context) { c.receiveLoop(ctx, p) })
 	}
 	gos(c.sendLoop)
-	gos(c.senseLoop)
-	gos(c.pulseLoop)
+	gos(c.routingLoop)
+	gos(c.healthLoop)
+	gos(c.dataLoop)
 	gos(c.publishLoop)
+	gos(c.saveLoop)
+	gos(c.superviseLoop)
 	var ctlErr error
 	if c.cfg.ControlSocket != "-" {
 		l, err := c.listenControl()
@@ -186,31 +247,60 @@ func (c *Controller) Run(ctx context.Context) error {
 			gos(func(ctx context.Context) { c.serveControl(ctx, l) })
 		}
 	}
+	_ = c.cfg.Watchdog.Notify("READY=1")
 	t := time.NewTicker(c.cfg.Timers.Tick)
 	defer t.Stop()
+	var fatal error
 loop:
 	for {
 		select {
 		case <-ctx.Done():
 			break loop
+		case fatal = <-c.fatal:
+			break loop
 		case r := <-c.reqs:
-			c.handle(ctx, r)
+			c.handle(r)
 		case <-t.C:
-			c.step(ctx)
+			c.step()
 		}
 	}
-	c.stopAsync()
+	_ = c.cfg.Watchdog.Notify("STOPPING=1")
+	cancel()
 	for _, p := range c.paths {
 		p.close()
 	}
 	wg.Wait()
-	c.asyncWG.Wait()
+	if fatal != nil {
+		// No magic close: if the restart does not come, the softdog
+		// reboots the node (fail-closed).
+		c.log.Error("HA controller exiting for a fail-closed restart", "err", fatal)
+		return fmt.Errorf("%w: %v", errFatal, fatal)
+	}
+	c.cancelJobs()
 	c.publish()
+	c.closeWatchdogClean()
+	if err := c.flushState(); err != nil {
+		c.log.Error("saving the HA state", "err", err)
+	}
 	c.log.Info("HA controller stopped", "role", c.Role())
 	if ctlErr != nil {
 		return fmt.Errorf("control socket: %w", ctlErr)
 	}
 	return nil
+}
+
+// fatalExit makes Run return an error (systemd restarts the controller):
+// first the fault marker, so the restarted controller starts FAULT and gives
+// up whatever is held.
+func (c *Controller) fatalExit(why string) {
+	if err := os.MkdirAll(filepath.Dir(c.cfg.FaultMarker), 0o755); err == nil {
+		_ = os.WriteFile(c.cfg.FaultMarker, []byte(why+"\n"), 0o644)
+	}
+	_ = os.Remove(c.cfg.ActiveMarker)
+	select {
+	case c.fatal <- errors.New(why):
+	default:
+	}
 }
 
 // removeLegacyFence deletes the Proxmox fencing settings an earlier version
@@ -384,7 +474,12 @@ func (c *Controller) receive(p path, from netip.Addr, pkt []byte) {
 	switch {
 	case errors.Is(err, errBadMAC):
 		c.peer.badMAC = now
-		c.logOnceLocked("badmac", slog.LevelError, "heartbeat from the peer fails authentication: the pair keys differ (FAULT, never a fencing trigger)", "path", p.String())
+		c.logOnceLocked("badmac", slog.LevelError, "heartbeat from the peer fails authentication: the pair keys differ (FAULT)", "path", p.String())
+		return
+	case errors.Is(err, errVersion):
+		c.peer.protoAt = now
+		c.peer.protoWhy = "the peer runs another HA protocol version (" + err.Error() + "): upgrade both nodes"
+		c.logOnceLocked("proto", slog.LevelError, c.peer.protoWhy, "path", p.String())
 		return
 	case err != nil:
 		return
@@ -399,6 +494,7 @@ func (c *Controller) receive(p path, from netip.Addr, pkt []byte) {
 		return
 	}
 	c.logOnceLocked("badmac", slog.LevelInfo, "")
+	c.logOnceLocked("proto", slog.LevelInfo, "")
 	prev := c.peer.hb
 	switch {
 	case !c.peer.heard && prev.Boot == "":
@@ -410,32 +506,77 @@ func (c *Controller) receive(p path, from netip.Addr, pkt []byte) {
 	case hb.Seq > prev.Seq:
 		c.peer.hb = hb
 	}
-	if c.peer.hb.Seq == hb.Seq && c.peer.hb.Boot == hb.Boot {
-		for nf, v := range hb.GTPCRestart {
-			if c.peer.restart == nil {
-				c.peer.restart = map[string]uint8{}
-			}
-			c.peer.restart[nf] = v
-		}
-	}
-	if c.role != RoleActive && hb.Role == RoleActive && c.st.NeedReseed != 0 && hb.Reseeded == c.st.NeedReseed {
-		c.log.Info("the active peer re-seeded this node's databases", "request", c.st.NeedReseed, "first_seed", c.st.Unseeded)
-		c.st.NeedReseed = 0
-		c.st.Unseeded = false
-		c.saveLocked()
-	}
+	cur := c.peer.hb
 	c.peer.seen[p] = now
 	c.peer.heard = true
+	c.peer.holding = holding(cur.Role)
 	if c.peer.lost {
 		c.peer.lost = false
 		c.log.Info("peer heard again", "peer", string(hb.Node), "role", string(hb.Role), "path", p.String())
+	}
+	c.notePeerLocked(cur)
+}
+
+// notePeerLocked records what a heartbeat proves: the peer's terms, its
+// GTP-C counters, a re-seed done, the maintenance mode.
+func (c *Controller) notePeerLocked(hb Heartbeat) {
+	dirty := false
+	if hb.Term > c.st.PeerTerm {
+		c.st.PeerTerm = hb.Term
+		dirty = true
+	}
+	if hb.Role == RoleActive {
+		// A term heard ACTIVE served (a PROMOTING-only term just raises
+		// the next term, through PeerTerm).
+		if hb.Term > c.st.ServedTerm {
+			c.st.ServedTerm = hb.Term
+			dirty = true
+		}
+		if c.role != RoleActive {
+			c.released = false
+			if c.st.LastActive {
+				c.st.LastActive = false
+				dirty = true
+			}
+			// Data-term event 4: this node released cleanly in term
+			// ReleasedAt and the peer took over in a later term.
+			if c.st.ReleasedAt != 0 && hb.Term > c.st.ReleasedAt {
+				c.log.Info("the peer took over from this node's released data: data term follows it", "data_term", hb.Term, "released_at", c.st.ReleasedAt)
+				c.st.DataTerm = max(c.st.DataTerm, hb.Term)
+				c.st.ReleasedAt = 0
+				dirty = true
+			}
+			// Data-term event 2: the active peer re-seeded this node.
+			if c.st.NeedReseed != 0 && hb.Reseeded == c.st.NeedReseed {
+				c.log.Info("the active peer re-seeded this node's databases", "request", c.st.NeedReseed, "data_term", hb.Term, "first_seed", c.st.Unseeded)
+				c.st.NeedReseed = 0
+				c.st.Unseeded = false
+				c.st.DataTerm = max(c.st.DataTerm, hb.Term)
+				dirty = true
+			}
+		}
+	}
+	for nf, v := range hb.GTPCRestart {
+		if c.st.PeerRestart == nil {
+			c.st.PeerRestart = map[string]uint8{}
+		}
+		if old, ok := c.st.PeerRestart[nf]; !ok || old != v {
+			c.st.PeerRestart[nf] = v
+			dirty = true
+		}
 	}
 	// The pair's maintenance mode: the newer change wins; on a tie, on.
 	if hb.MaintVer > c.st.MaintVer || (hb.MaintVer == c.st.MaintVer && hb.Maint && !c.st.Maintenance) {
 		if hb.Maint != c.st.Maintenance {
 			c.log.Info("maintenance mode changed on the peer", "maintenance", hb.Maint)
+			if hb.Maint {
+				c.st.MaintSince = wall(c.clock.Now())
+			}
 		}
 		c.st.Maintenance, c.st.MaintVer = hb.Maint, hb.MaintVer
+		dirty = true
+	}
+	if dirty {
 		c.saveLocked()
 	}
 }
@@ -478,14 +619,17 @@ func (c *Controller) send() {
 func (c *Controller) heartbeat() Heartbeat {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := c.clock.Now()
 	return Heartbeat{
 		Node: c.cfg.Node.ID, Boot: c.cfg.BootID, Seq: c.cfg.Seq(),
-		Role: c.role, Term: c.st.Term, LastActive: c.st.LastActive,
-		OSPF: c.sense.ospf, Health: c.sense.health, Position: c.sense.pos, Chrony: c.sense.chrony,
-		Released: c.released, Unclean: c.unclean,
-		NeedReseed: c.st.NeedReseed, Reseeded: c.st.PeerReseeded, Unseeded: c.st.Unseeded,
+		Role: c.role, Term: c.st.Term, DataTerm: c.st.DataTerm, ServedTerm: c.st.ServedTerm,
+		Attached: c.attachedNow, Eligible: c.eligible, CaughtUp: c.data.caughtUp,
+		Health: c.hd.h, Position: c.data.pos, Released: c.released,
+		HealthDemoted: !c.st.HealthDemotion.IsZero() && now.Sub(c.st.HealthDemotion) < c.cfg.Timers.FlapHold,
+		Identity:      c.ident,
+		NeedReseed:    c.st.NeedReseed, Reseeded: c.st.PeerReseeded, Unseeded: c.st.Unseeded,
 		Maint: c.st.Maintenance, MaintVer: c.st.MaintVer,
-		GTPCRestart: c.sense.restart,
+		GTPCRestart: c.data.restart,
 	}
 }
 
@@ -495,120 +639,6 @@ func (c *Controller) kickSend() {
 	case c.kick <- struct{}{}:
 	default:
 	}
-}
-
-// ----------------------------------------------------------------- sensors
-
-func (c *Controller) senseLoop(ctx context.Context) {
-	t := time.NewTicker(c.cfg.Timers.Sense)
-	defer t.Stop()
-	for {
-		c.senseOnce(ctx)
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-	}
-}
-
-// senseOnce reads OSPF, health, the replication position and (every
-// reconcile interval) the clock's sync state.
-func (c *Controller) senseOnce(ctx context.Context) {
-	c.mu.Lock()
-	role := c.role
-	needChrony := !c.sense.ok || c.clock.Now().Sub(c.sense.chronyAt) >= c.cfg.Timers.Reconcile
-	c.mu.Unlock()
-	call := func(f func(context.Context)) {
-		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		f(cctx)
-	}
-	var (
-		ospf   OSPF
-		health Health
-		pos    Position
-		posErr error
-		chrony bool
-	)
-	call(func(ctx context.Context) {
-		var err error
-		if ospf, err = c.act.Network.OSPF(ctx); err != nil {
-			ospf = OSPF{}
-			c.logOnce("ospf", slog.LevelWarn, "reading OSPF", "err", err)
-		} else {
-			c.logOnce("ospf", slog.LevelInfo, "")
-		}
-	})
-	call(func(ctx context.Context) {
-		var err error
-		if health, err = c.act.Network.Health(ctx, role, c.cfg.Timers.UnitFail); err != nil {
-			health = Health{OK: false, Detail: "health check: " + err.Error()}
-		}
-	})
-	call(func(ctx context.Context) {
-		if pos, posErr = c.act.Data.Position(ctx); posErr != nil {
-			c.logOnce("position", slog.LevelWarn, "reading the replication position", "err", posErr)
-		} else {
-			c.logOnce("position", slog.LevelInfo, "")
-		}
-	})
-	if needChrony {
-		call(func(ctx context.Context) {
-			var err error
-			if chrony, err = c.cfg.ChronySynced(ctx); err != nil {
-				c.logOnce("chrony", slog.LevelWarn, "reading the clock's sync state", "err", err)
-			} else {
-				c.logOnce("chrony", slog.LevelInfo, "")
-			}
-		})
-	}
-	restart := c.readRestartCounters()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.sense.restart = restart
-	c.sense.ospf = ospf
-	c.sense.health = health
-	if posErr == nil {
-		c.sense.pos = pos
-	}
-	if needChrony {
-		c.sense.chrony = chrony
-		c.sense.chronyAt = c.clock.Now()
-	}
-	c.sense.ok = true
-}
-
-// pulseLoop notices a stalled process (a paused VM, a clock jump) even
-// while the decision loop is busy in a long action.
-func (c *Controller) pulseLoop(ctx context.Context) {
-	t := time.NewTicker(c.cfg.Timers.Tick)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-		now := c.clock.Now()
-		c.mu.Lock()
-		c.observeGapLocked(now)
-		c.mu.Unlock()
-	}
-}
-
-// observeGapLocked restarts the timers when too much time passed since the
-// last tick: whatever happened meanwhile was not observed, so it must not
-// count (the peer is not "lost" because this process did not run).
-func (c *Controller) observeGapLocked(now time.Time) {
-	if gap := now.Sub(c.lastPulse); gap > c.cfg.Timers.Gap {
-		c.log.Warn("controller stalled (paused VM or clock jump): restarting the timers", "gap", gap.Round(time.Millisecond).String())
-		c.peer.baseline = now
-		c.ospfBadSince = time.Time{}
-		c.peerGoodSince = time.Time{}
-		c.noActiveSince = time.Time{}
-	}
-	c.lastPulse = now
 }
 
 // ------------------------------------------------------------------ status
@@ -630,8 +660,7 @@ func (c *Controller) publish() {
 	st := c.Status()
 	b, err := marshalStatus(st)
 	if err == nil {
-		gid := c.cfg.SocketGID
-		err = writeAtomic(c.cfg.StatusFile, b, 0o640, gid)
+		err = writeAtomic(c.cfg.StatusFile, b, 0o640, c.cfg.SocketGID)
 	}
 	if err != nil {
 		c.logOnce("publish", slog.LevelError, "publishing the status", "file", c.cfg.StatusFile, "err", err)
@@ -649,33 +678,80 @@ func (c *Controller) Status() Status {
 	pv := PeerView{
 		Node:       string(c.cfg.Node.Peer.ID),
 		Management: c.cfg.Node.Peer.Management.String(),
-		SeenLink:   p.seen[pathLink],
-		SeenMgmt:   p.seen[pathMgmt],
+		SeenLink:   wall(p.seen[pathLink]),
+		SeenMgmt:   wall(p.seen[pathMgmt]),
 		BadMAC:     c.badMACLocked(now),
 		Lost:       c.peerLostLocked(now),
 	}
 	if p.heard {
-		pv.Role, pv.Term, pv.Maint, pv.Unseeded = p.hb.Role, p.hb.Term, p.hb.Maint, p.hb.Unseeded
-		pv.Position, pv.OSPF, pv.Health = p.hb.Position, p.hb.OSPF, p.hb.Health
+		h := p.hb
+		pv.Role, pv.Term, pv.DataTerm, pv.Maint, pv.Unseeded = h.Role, h.Term, h.DataTerm, h.Maint, h.Unseeded
+		pv.Attached, pv.Eligible, pv.CaughtUp, pv.Released = h.Attached, h.Eligible, h.CaughtUp, h.Released
+		pv.IdentityOK = c.ident != "" && h.Identity == c.ident
+		pv.Position, pv.Health = h.Position, h.Health
+	}
+	rs := RoutingStatus{Known: c.routingKnownLocked(now), ReadAt: wall(c.rd.at), Upstream: c.cfg.Upstream.String()}
+	if c.rd.ok {
+		a := c.rd.asm
+		rs.Attached, rs.Exclusive, rs.PeerRouted, rs.PeerHolds = a.Attached, a.Exclusive(), a.PeerRouted, a.PeerHolds
+		if a.Peer != nil {
+			rs.PeerCost = a.Peer.Cost
+		}
+		if a.Own != nil {
+			rs.OwnCost = a.Own.Cost
+		}
+		for _, f := range a.Foreign {
+			rs.Foreign = append(rs.Foreign, f.Router.String())
+		}
+		if c.rd.r.DR.IsValid() {
+			rs.DR = c.rd.r.DR.String()
+		}
+		for _, l := range c.rd.r.Local {
+			rs.Local = append(rs.Local, l.String())
+		}
 	}
 	detail := c.detail
 	if p.badWhy != "" && now.Sub(p.badAt) < c.cfg.Timers.PeerLost {
 		detail = p.badWhy
 	}
-	return Status{
+	st := Status{
 		Node:           string(c.cfg.Node.ID),
 		Role:           c.role,
 		Term:           c.st.Term,
+		Cost:           c.costLocked(),
+		DataTerm:       c.st.DataTerm,
+		ServedTerm:     c.st.ServedTerm,
 		Maintenance:    c.st.Maintenance,
+		Isolated:       c.isolatedLocked(now),
 		Updated:        wall(now),
-		OSPF:           c.sense.ospf,
-		Health:         c.sense.health,
-		Position:       c.sense.pos,
+		Routing:        rs,
+		Health:         c.hd.h,
+		Position:       c.data.pos,
 		Peer:           pv,
 		LastTransition: c.transition,
 		Detail:         detail,
 		Unseeded:       c.st.Unseeded,
+		Eligible:       c.eligible,
+		NotEligible:    c.notEligible,
+		Trigger:        c.trigger,
+		Watchdog:       c.wd,
+		Alerts:         c.alertListLocked(),
 	}
+	if !c.confirmSince.IsZero() {
+		st.Confirmed = now.Sub(c.confirmSince).Seconds()
+	}
+	if j := c.action; j != nil {
+		st.Action = &ActionStatus{Kind: j.kind, Started: wall(j.started), Deadline: wall(j.deadline), Reason: j.reason}
+	}
+	return st
+}
+
+// costLocked is the floating cost this node renders.
+func (c *Controller) costLocked() int {
+	if holding(c.role) {
+		return FloatingCost(c.st.Term)
+	}
+	return CostStandby
 }
 
 // wall strips the monotonic reading (for JSON and comparisons by value).
@@ -711,8 +787,56 @@ func (c *Controller) logOnceLocked(key string, level slog.Level, msg string, arg
 
 // ------------------------------------------------------------------- state
 
+// saveLocked persists the state: through the saver goroutine while Run
+// runs (state saves stay off the decision loop), at once otherwise.
 func (c *Controller) saveLocked() {
+	if c.async {
+		select {
+		case c.saveCh <- struct{}{}:
+		default:
+		}
+		return
+	}
 	if err := saveState(c.cfg.StateFile, c.st); err != nil {
 		c.log.Error("saving the HA state", "file", c.cfg.StateFile, "err", err)
 	}
+}
+
+func (c *Controller) saveLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.saveCh:
+		}
+		if err := c.flushState(); err != nil {
+			c.logOnce("save", slog.LevelError, "saving the HA state", "file", c.cfg.StateFile, "err", err)
+		} else {
+			c.logOnce("save", slog.LevelInfo, "")
+		}
+	}
+}
+
+// flushState writes the current state now (the newest snapshot wins: the
+// snapshot is taken under the save lock).
+func (c *Controller) flushState() error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+	c.mu.Lock()
+	snap := c.st
+	snap.PeerRestart = cloneCounters(c.st.PeerRestart)
+	snap.Boots = slices.Clone(c.st.Boots)
+	c.mu.Unlock()
+	return saveState(c.cfg.StateFile, snap)
+}
+
+func cloneCounters(m map[string]uint8) map[string]uint8 {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]uint8, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
 }

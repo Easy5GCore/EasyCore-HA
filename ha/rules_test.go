@@ -2,10 +2,10 @@ package ha
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -13,419 +13,788 @@ import (
 	"time"
 )
 
-// Rule 1: a node boots as standby, makes sure it holds nothing, promotes
-// nothing.
+func isActive(r *rig) func() bool { return func() bool { return r.c.Role() == RoleActive } }
+
+func isFault(r *rig) func() bool { return func() bool { return r.c.Role() == RoleFault } }
+
+// wantFault: the node passes through FAULT within d.
+func (r *rig) wantFault(d time.Duration, peer func() bool) {
+	r.t.Helper()
+	if !r.until(d, peer, isFault(r)) {
+		r.wantRole(RoleFault)
+	}
+}
+
+// standbyBehind is node a as the standby of an active peer b in term 1:
+// the peer's stubs are routed, everything is caught up.
+func standbyBehind(t *testing.T, opts ...rigOpt) *rig {
+	t.Helper()
+	r := newRig(t, append([]rigOpt{withState(persisted{Term: 1, PeerTerm: 1, ServedTerm: 1, DataTerm: 1})}, opts...)...)
+	r.peerW(func(n *wnode) { n.cost = FloatingCost(1) })
+	r.run(time.Second, r.beats(activePeer(1)))
+	r.wantRole(RoleStandby)
+	if !r.c.Status().Eligible {
+		t.Fatalf("the standby is not eligible: %s", r.c.Status().NotEligible)
+	}
+	return r
+}
+
 func TestBootIsStandby(t *testing.T) {
 	r := newRig(t)
-	r.tick()
 	r.wantRole(RoleStandby)
-	if calls := r.net.Calls(); indexOf(calls, "apply:standby:10") < 0 {
-		t.Fatalf("network calls %v: want the standby role applied", calls)
-	}
-	if r.data.count("demote") != 1 || r.data.count("promote") != 0 {
-		t.Fatalf("data calls %v: want one demote (fail-closed), no promote", r.data.Calls())
+	r.tick()
+	if r.net.count("standby:standby") != 1 || r.net.count("activate") != 0 {
+		t.Fatalf("a booting node must only make sure it holds nothing: %v", r.net.Calls())
 	}
 }
 
-// A restart of the controller on the active node resumes as active.
 func TestResumeActiveFromMarker(t *testing.T) {
-	r := newRig(t, withMarker(), withState(persisted{Term: 4, LastActive: true, Cost: CostNormal}))
+	r := newRig(t, activeAt(4))
 	r.wantRole(RoleActive)
-	r.deliver(r.peerHB(nil), nil)
-	r.tick()
+	r.run(time.Second, r.beats(nil))
 	r.wantRole(RoleActive)
-	if r.data.count("promote") != 0 || r.data.count("demote") != 0 {
-		t.Fatalf("data calls %v: a resume must not touch the databases", r.data.Calls())
-	}
-	if calls := r.net.Calls(); indexOf(calls, "apply:active:10") < 0 {
-		t.Fatalf("network calls %v: want the active role re-applied", calls)
-	}
-	if r.c.Term() != 4 {
-		t.Fatalf("term %d, want 4", r.c.Term())
+	if r.net.count("activate:59996") == 0 || r.data.count("promote") != 0 {
+		t.Fatalf("the resumed active must reconcile with its cost, not promote again: %v %v", r.net.Calls(), r.data.Calls())
 	}
 }
 
-// Rule 2a: the peer released the service.
-func TestPromoteOnPeerRelease(t *testing.T) {
-	log := &callLog{}
-	r := newRig(t)
-	r.data.log = log
-	r.net.onApply = func(role Role, cost int) { log.add("apply:" + string(role)) }
-	r.run(time.Second, r.beats(activePeer(1)))
-	r.wantRole(RoleStandby)
-	r.deliver(r.peerHB(func(h *Heartbeat) { h.Role, h.Term, h.Released, h.LastActive = RoleStandby, 1, true, true }), nil)
-	r.tick()
-	r.wantRole(RoleActive)
-	if r.c.Term() != 2 {
-		t.Fatalf("term %d, want max(0,1)+1 = 2", r.c.Term())
-	}
-	calls := log.all()
-	p, a := indexOf(calls, "data:promote:false"), indexOf(calls, "apply:active")
-	if p < 0 || a < 0 || p > a {
-		t.Fatalf("calls %v: want the databases promoted (not forced) before the network", calls)
-	}
-	if got := r.net.Calls(); got[len(got)-1] != "apply:active:5" {
-		t.Fatalf("network calls %v: want a promotion with cost 5", got)
-	}
-	// The term is persisted.
-	st, err := loadState(r.cfg.StateFile)
-	if err != nil || st.Term != 2 || !st.LastActive {
-		t.Fatalf("state %+v (%v): want term 2, last active", st, err)
-	}
-	if hb := r.c.heartbeat(); hb.Released || hb.Role != RoleActive {
-		t.Fatalf("heartbeat %+v: want active, not released", hb)
-	}
-}
-
-// A release from an older term is stale (a handoff that was consumed).
-func TestStaleReleaseIgnored(t *testing.T) {
-	r := newRig(t, withState(persisted{Term: 3}))
-	r.run(2*time.Second, r.beats(func(h *Heartbeat) { h.Term, h.Released = 1, true }))
-	r.wantRole(RoleStandby)
-}
-
-// T5: one path lost (management or the pair link) is not a lost peer.
-func TestOnePathLostIsNotPeerLost(t *testing.T) {
-	for _, p := range []path{pathLink, pathMgmt} {
-		t.Run("only "+p.String(), func(t *testing.T) {
-			r := newRig(t)
-			r.run(time.Minute, r.beats(activePeer(1), p))
-			r.wantRole(RoleStandby)
-			st := r.c.Status()
-			stale := st.Peer.SeenMgmt
-			if p == pathMgmt {
-				stale = st.Peer.SeenLink
-			}
-			if st.Peer.Lost || !stale.IsZero() {
-				t.Fatalf("peer view %+v: want not lost, the other path never seen", st.Peer)
-			}
-		})
-	}
-}
-
-// The preconditions of a promotion.
-func TestPreconditionsBlockPromotion(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		set  func(r *rig)
-		want Role
-	}{
-		{"ospf not full", func(r *rig) { r.net.set(func(n *fakeNetwork) { n.ospf.Full = false }) }, RoleStandby},
-		{"clock not synced", func(r *rig) { r.setChrony(false) }, RoleStandby},
-		{"not caught up", func(r *rig) { r.data.set(func(d *fakeData) { d.caughtUp = false }) }, RoleStandby},
-		{"not healthy", func(r *rig) { r.net.set(func(n *fakeNetwork) { n.health = Health{Detail: "mongod down"} }) }, RoleFault},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := newRig(t)
-			tc.set(r)
-			released := r.beats(func(h *Heartbeat) { h.Term, h.Released, h.LastActive = 1, true, true })
-			r.run(5*time.Second, released)
-			r.wantRole(tc.want)
-			// The hard failover has the same preconditions, before any fencing.
-			r.run(20*time.Second, nil)
-			if r.data.count("promote") != 0 {
-				t.Fatalf("promoted: %v", r.data.Calls())
-			}
-		})
-	}
-}
-
-// Rule 2c: both alive, neither active for Liveness.
-func TestLiveness(t *testing.T) {
-	type side struct {
-		term uint64
-		last bool
-		pos  Position
-	}
-	gt := func(s string) Position { return Position{MariaDB: s} }
-	for _, tc := range []struct {
-		name      string
-		self      side
-		peer      side
-		b         bool // this node is b
-		promotes  bool
-		afterLong bool // promotes after 2x Liveness anyway
-	}{
-		{"higher term", side{term: 2}, side{term: 1}, false, true, true},
-		{"lower term", side{term: 1}, side{term: 2}, false, false, true},
-		{"tie goes to a", side{}, side{}, false, true, true},
-		{"tie: b waits", side{}, side{}, true, false, true},
-		{"was last active", side{term: 1, last: true}, side{term: 1}, true, true, true},
-		{"further data", side{pos: gt("0-1-120")}, side{pos: gt("0-2-100")}, true, true, true},
-		{"behind in data", side{pos: gt("0-1-90")}, side{pos: gt("0-2-100")}, false, false, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			opts := []rigOpt{withState(persisted{Term: tc.self.term, LastActive: tc.self.last})}
-			if tc.b {
-				opts = append(opts, asNodeB())
-			}
-			r := newRig(t, opts...)
-			r.data.set(func(d *fakeData) { d.pos = tc.self.pos })
-			peer := r.beats(func(h *Heartbeat) { h.Term, h.LastActive, h.Position = tc.peer.term, tc.peer.last, tc.peer.pos })
-			r.run(14*time.Second, peer)
-			r.wantRole(RoleStandby)
-			r.run(2*time.Second, peer)
-			if tc.promotes {
-				r.wantRole(RoleActive)
-				return
-			}
-			r.wantRole(RoleStandby)
-			r.run(15*time.Second, peer)
-			if tc.afterLong {
-				r.wantRole(RoleActive)
-			}
-		})
-	}
-}
-
-// A peer that cannot serve does not block the liveness rule.
-func TestLivenessPeerCannotServe(t *testing.T) {
-	r := newRig(t, asNodeB())
-	peer := r.beats(func(h *Heartbeat) { h.OSPF.Full = false })
-	r.run(16*time.Second, peer)
-	r.wantRole(RoleActive)
-}
-
-// Rule 3, T4: the active's OSPF is not Full for OSPFLoss while the peer is
-// Full and healthy: release, FAULT; Full again: standby.
-func TestOSPFLossDemotes(t *testing.T) {
-	r := newRig(t, withMarker(), withState(persisted{Term: 1, LastActive: true}))
-	peer := r.beats(nil)
-	r.run(time.Second, peer)
-	r.net.set(func(n *fakeNetwork) { n.ospf.Full = false })
-	r.run(44*time.Second, peer)
-	r.wantRole(RoleActive)
-	r.run(2*time.Second, peer)
+// After a fault exit the controller starts FAULT whatever the marker says,
+// gives everything up, and clears the marker once it holds nothing.
+func TestFaultExitStartsFault(t *testing.T) {
+	r := newRig(t, activeAt(3), func(r *rig, c *Config) {
+		if err := os.WriteFile(c.FaultMarker, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	})
 	r.wantRole(RoleFault)
+	r.run(time.Second, r.beats(nil))
+	if r.net.count("standby:fault") == 0 || r.data.count("demote") == 0 {
+		t.Fatalf("a fault exit must give everything up: %v %v", r.net.Calls(), r.data.Calls())
+	}
+	if _, err := os.Stat(r.cfg.FaultMarker); !os.IsNotExist(err) {
+		t.Fatal("the fault marker was not cleared after a clean reconcile")
+	}
+	r.run(time.Second, r.beats(nil))
+	r.wantRole(RoleStandby)
+}
+
+// Switchover (D5 on the peer, Gone by release here): no promotion while the
+// peer's stubs are still routed, then Confirm, then the term and cost.
+func TestPromoteOnRelease(t *testing.T) {
+	r := standbyBehind(t)
+	r.run(2*time.Second, r.beats(releasedPeer(1)))
+	r.wantRole(RoleStandby) // its stubs are still in the LSDB (LSA throttle)
+	r.peerW(func(n *wnode) { n.cost = 0 })
+	start := r.clk.Now()
+	if !r.until(10*time.Second, r.beats(releasedPeer(1)), isActive(r)) {
+		r.wantRole(RoleActive)
+	}
+	if el := r.clk.Now().Sub(start); el < 6*time.Second || el > 7*time.Second {
+		t.Fatalf("promoted %s after X held, want Confirm (6 s)", el)
+	}
+	if r.c.Term() != 2 || r.w.get(r.cfg.Node.Transit).cost != FloatingCost(2) {
+		t.Fatalf("term %d, announced cost %d", r.c.Term(), r.w.get(r.cfg.Node.Transit).cost)
+	}
 	calls := r.net.Calls()
-	if calls[len(calls)-1] != "apply:fault:10" || r.data.count("demote") != 1 {
-		t.Fatalf("network %v data %v: want the fault role applied and the databases demoted", calls, r.data.Calls())
+	if g, a := indexOf(calls, "guard:false"), indexOf(calls, "activate:59998"); g < 0 || a < 0 || g > a {
+		t.Fatalf("the guard must go off just before the addresses: %v", calls)
 	}
-	if hb := r.c.heartbeat(); !hb.Released || hb.Unclean {
-		t.Fatalf("heartbeat %+v: want released", hb)
+	if r.data.count("promote:false") != 1 {
+		t.Fatalf("a released, attached peer: graceful database promotion: %v", r.data.Calls())
 	}
-	r.run(10*time.Second, peer)
-	r.wantRole(RoleFault)
-	r.net.set(func(n *fakeNetwork) { n.ospf.Full = true })
-	r.run(time.Second, peer)
+	st, _ := ReadState(r.cfg.StateFile)
+	if st.Term != 2 || st.DataTerm != 2 {
+		t.Fatalf("persisted %+v", st)
+	}
+}
+
+// Confirm runs over the conjunction: a 4-s stall of the active (silent and
+// dropped by the routers) never promotes.
+func TestShortStallNeverPromotes(t *testing.T) {
+	r := standbyBehind(t)
+	r.peerW(func(n *wnode) { n.attached = false })
+	r.run(4*time.Second, nil)
+	r.peerW(func(n *wnode) { n.attached = true })
+	r.run(10*time.Second, r.beats(activePeer(1)))
 	r.wantRole(RoleStandby)
-}
-
-// Rule 3 needs the peer Full and healthy all along.
-func TestOSPFLossPeerNotReady(t *testing.T) {
-	r := newRig(t, withMarker(), withState(persisted{Term: 1}))
-	r.net.set(func(n *fakeNetwork) { n.ospf.Full = false })
-	flap := 0
-	r.run(2*time.Minute, func() bool {
-		flap++
-		r.deliver(r.peerHB(func(h *Heartbeat) { h.OSPF.Full = flap%300 != 0 }), nil) // not Full once every 30 s
-		return true
-	})
-	r.wantRole(RoleActive)
-	r2 := newRig(t, withMarker())
-	r2.net.set(func(n *fakeNetwork) { n.ospf.Full = false })
-	r2.run(time.Minute, nil) // no peer at all
-	r2.wantRole(RoleActive)
-}
-
-// Rule 3: a critical unit failing on the active with a healthy peer.
-func TestFailingUnitsDemote(t *testing.T) {
-	r := newRig(t, withMarker())
-	r.net.set(func(n *fakeNetwork) { n.health = Health{OK: false, Failing: []string{"open5gs-amfd"}} })
-	r.run(5*time.Second, r.beats(func(h *Heartbeat) { h.Health.OK = false }))
-	r.wantRole(RoleActive) // the peer is not healthy: keep serving
-	r.run(time.Second, r.beats(nil))
-	r.wantRole(RoleFault)
-	if tr := r.c.Status().LastTransition; !strings.Contains(tr.Reason, "open5gs-amfd") {
-		t.Fatalf("transition %+v", tr)
+	if r.data.count("promote") != 0 {
+		t.Fatal("promoted on a 4-s stall")
 	}
 }
 
-// A failed demotion is never "released"; it is retried until it succeeds.
-func TestFailedDemoteIsNotReleased(t *testing.T) {
-	r := newRig(t, withMarker())
-	r.net.set(func(n *fakeNetwork) {
-		n.health = Health{Failing: []string{"open5gs-smfd"}}
-		n.applyErr[RoleFault] = errTest
-	})
+// Gone by loss promotes only with X: a silent but routed peer is never
+// taken over ("peer silent but routed").
+func TestLostPeerWaitsForX(t *testing.T) {
+	r := standbyBehind(t)
+	r.run(20*time.Second, nil)
+	r.wantRole(RoleStandby)
+	if !r.hasAlert("peer-silent-routed") {
+		t.Fatal("no peer-silent-routed alert")
+	}
+	r.peerW(func(n *wnode) { n.attached = false }) // the DR dropped it
+	if !r.until(8*time.Second, nil, isActive(r)) {
+		r.wantRole(RoleActive)
+	}
+	if r.data.count("promote:true") != 1 {
+		t.Fatalf("a lost, unattached peer: forced database promotion: %v", r.data.Calls())
+	}
+}
+
+// V4: an ACTIVE peer that is heard but not a routed holder (a wedged ospfd,
+// lost stubs) is Gone after PeerDetached counted while this node is
+// attached.
+func TestGoneHeardActiveNotRouted(t *testing.T) {
+	r := standbyBehind(t)
+	r.peerW(func(n *wnode) { n.attached = false })
+	r.run(29*time.Second, r.beats(activePeer(1)))
+	r.wantRole(RoleStandby)
+	start := r.clk.Now()
+	if !r.until(10*time.Second, r.beats(activePeer(1)), isActive(r)) {
+		r.wantRole(RoleActive)
+	}
+	if el := r.clk.Now().Sub(start); el < 6*time.Second {
+		t.Fatalf("promoted %s after the detach clause held", el)
+	}
+}
+
+// A heard PROMOTING peer (a slow database promotion) is never Gone by the
+// detach clause: its own deadline bounds it.
+func TestPromotingPeerNotGone(t *testing.T) {
+	r := newRig(t, withState(persisted{Term: 1, PeerTerm: 1, ServedTerm: 1, DataTerm: 1}))
+	r.run(time.Minute, r.beats(func(h *Heartbeat) { h.Role, h.Term = RolePromoting, 2 }))
+	r.wantRole(RoleStandby)
+	if r.data.count("promote") != 0 {
+		t.Fatal("took over from a peer still promoting")
+	}
+}
+
+// Idle with an unheard peer: node a after StartupGrace (60 s) + Confirm,
+// node b after 90 s + Confirm.
+func TestIdleStartupGraceStagger(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		opts  []rigOpt
+		grace time.Duration
+	}{{"a", nil, 60 * time.Second}, {"b", []rigOpt{asNodeB()}, 90 * time.Second}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, tc.opts...)
+			r.run(tc.grace, nil)
+			r.wantRole(RoleStandby)
+			if !r.until(7*time.Second, nil, isActive(r)) {
+				r.wantRole(RoleActive)
+			}
+		})
+	}
+}
+
+// Both heard idle: the first-ranked node promotes after Liveness + Confirm;
+// the other waits unless the first-ranked one is not eligible.
+func TestIdleRanking(t *testing.T) {
+	a := newRig(t)
+	if !a.until(22*time.Second, a.beats(nil), isActive(a)) {
+		a.wantRole(RoleActive)
+	}
+	b := newRig(t, asNodeB())
+	b.run(40*time.Second, b.beats(nil))
+	b.wantRole(RoleStandby)
+	b2 := newRig(t, asNodeB())
+	if !b2.until(22*time.Second, b2.beats(func(h *Heartbeat) { h.Eligible = false }), isActive(b2)) {
+		b2.wantRole(RoleActive)
+	}
+	// A higher data term ranks first, whatever the node.
+	b3 := newRig(t, asNodeB(), withState(persisted{Term: 3, DataTerm: 3, ServedTerm: 3}))
+	if !b3.until(22*time.Second, b3.beats(func(h *Heartbeat) { h.Term, h.DataTerm, h.ServedTerm = 2, 2, 2 }), isActive(b3)) {
+		b3.wantRole(RoleActive)
+	}
+}
+
+// Not attached, or an unknown routing reading: never exclusive, never a
+// promotion.
+func TestNoAttachNoPromotion(t *testing.T) {
+	r := newRig(t)
+	r.selfW(func(n *wnode) { n.attached = false })
+	r.run(2*time.Minute, nil)
+	r.wantRole(RoleStandby)
+	u := newRig(t)
+	u.net.set(func(n *fakeNetwork) { n.routingErr = errors.New("vtysh: ospfd is not running") })
+	u.run(2*time.Minute, nil)
+	u.wantRole(RoleStandby)
+	if r.data.count("promote")+u.data.count("promote") != 0 {
+		t.Fatal("promoted without attachment")
+	}
+}
+
+// Critic scenario: the upstream router restarts, so there is no DR. Both
+// nodes read "not attached": nobody promotes, D3 cannot fire; a node that
+// re-attaches 10 s before the other fires nothing.
+func TestUpstreamRestartNoDR(t *testing.T) {
+	act := newRig(t, activeAt(2))
+	sb := newRig(t, asNodeB(), withState(persisted{Term: 2, PeerTerm: 2, ServedTerm: 2, DataTerm: 2}))
+	sb.peerW(func(n *wnode) { n.cost = FloatingCost(2) })
+	for _, r := range []*rig{act, sb} {
+		r.run(time.Second, r.beats(func(h *Heartbeat) {
+			if r == sb {
+				activePeer(2)(h)
+			}
+		}))
+	}
+	notAttached := func(h *Heartbeat) { h.Attached = false }
+	act.w.dr, sb.w.dr = false, false
+	act.run(90*time.Second, act.beats(notAttached))
+	sb.run(90*time.Second, sb.beats(func(h *Heartbeat) { activePeer(2)(h); h.Attached = false }))
+	// The DR is back; the peer re-attaches 10 s before this node.
+	act.w.dr, sb.w.dr = true, true
+	act.selfW(func(n *wnode) { n.attached = false })
+	sb.peerW(func(n *wnode) { n.attached = false })
+	act.run(10*time.Second, act.beats(nil))
+	sb.run(10*time.Second, sb.beats(activePeer(2)))
+	act.selfW(func(n *wnode) { n.attached = true })
+	sb.peerW(func(n *wnode) { n.attached = true })
+	act.run(30*time.Second, act.beats(nil))
+	sb.run(30*time.Second, sb.beats(activePeer(2)))
+	act.wantRole(RoleActive)
+	sb.wantRole(RoleStandby)
+	if act.net.count("kill")+sb.data.count("promote") != 0 {
+		t.Fatalf("an upstream restart caused a demotion or a promotion: %v %v", act.net.Calls(), sb.data.Calls())
+	}
+}
+
+// D1: the peer is a routed holder with a lower cost (a newer term); equal
+// costs: node b gives way.
+func TestD1Outranked(t *testing.T) {
+	r := newRig(t, activeAt(2))
+	r.peerW(func(n *wnode) { n.cost = FloatingCost(3) })
+	r.wantFault(time.Second, nil)
+	if r.net.count("kill") != 1 || r.net.count("release") != 0 {
+		t.Fatalf("D1 must kill: %v", r.net.Calls())
+	}
+	eqA := newRig(t, activeAt(2))
+	eqA.peerW(func(n *wnode) { n.cost = FloatingCost(2) })
+	eqA.run(time.Second, nil)
+	eqA.wantRole(RoleActive)
+	eqB := newRig(t, asNodeB(), activeAt(2))
+	eqB.peerW(func(n *wnode) { n.cost = FloatingCost(2) })
+	eqB.wantFault(time.Second, nil)
+}
+
+// A foreign holder blocks X and alerts, but never triggers D1.
+func TestForeignHolder(t *testing.T) {
+	act := newRig(t, activeAt(2))
+	act.w.foreign = 10
+	act.run(3*time.Second, act.beats(nil))
+	act.wantRole(RoleActive)
+	if !act.hasAlert("foreign-holder") {
+		t.Fatal("no foreign-holder alert")
+	}
+	sb := standbyBehind(t)
+	sb.w.foreign = 10
+	sb.peerW(func(n *wnode) { n.attached = false })
+	sb.run(30*time.Second, nil)
+	sb.wantRole(RoleStandby)
+	if sb.data.count("promote") != 0 {
+		t.Fatal("promoted while a foreign router announces the floating addresses")
+	}
+}
+
+// D2: the peer heard ACTIVE with a higher term (equal: node b).
+func TestD2DualActive(t *testing.T) {
+	r := newRig(t, activeAt(2))
+	r.run(time.Second, r.beats(activePeer(1)))
+	r.wantRole(RoleActive)
+	r.wantFault(time.Second, r.beats(activePeer(3)))
+	if r.net.count("kill") != 1 {
+		t.Fatalf("D2 must kill: %v", r.net.Calls())
+	}
+}
+
+// Critic scenario: a paused old active resumes after the peer took over: it
+// changes nothing but gives up (kill) on the first heartbeat or LSDB
+// reading, guard first.
+func TestPausedOldActiveResumes(t *testing.T) {
+	r := newRig(t, activeAt(2))
 	r.run(time.Second, r.beats(nil))
+	activates := r.net.count("activate")
+	r.clk.Advance(2 * time.Minute) // paused
+	r.peerW(func(n *wnode) { n.cost = FloatingCost(3) })
+	r.deliver(r.peerHB(activePeer(3)), nil)
+	r.tick()
 	r.wantRole(RoleFault)
-	if hb := r.c.heartbeat(); hb.Released || !hb.Unclean {
-		t.Fatalf("heartbeat %+v: a failed demotion must be unclean, not released", hb)
+	if r.net.count("activate") != activates || r.net.count("kill") != 1 {
+		t.Fatalf("the resumed node must only kill: %v", r.net.Calls())
+	}
+}
+
+// D3: not attached for IsoDemote while the peer is heard, attached and
+// healthy; without such a peer it only reports isolated.
+func TestD3Isolated(t *testing.T) {
+	r := newRig(t, activeAt(2))
+	r.selfW(func(n *wnode) { n.attached = false })
+	r.run(29*time.Second, r.beats(nil))
+	r.wantRole(RoleActive)
+	r.wantFault(2*time.Second, r.beats(nil))
+	if r.net.count("kill") != 1 {
+		t.Fatalf("D3 must kill: %v", r.net.Calls())
+	}
+	alone := newRig(t, activeAt(2))
+	alone.selfW(func(n *wnode) { n.attached = false })
+	alone.run(time.Minute, alone.beats(func(h *Heartbeat) { h.Attached = false }))
+	alone.wantRole(RoleActive)
+	if !alone.c.Status().Isolated || !alone.hasAlert("isolated") {
+		t.Fatal("an active node detached for over a minute must report isolated")
+	}
+}
+
+// D4: a critical check failing for its window while the peer can take
+// over: release (not kill), FAULT, FlapHold recorded.
+func TestD4Unhealthy(t *testing.T) {
+	r := newRig(t, activeAt(2))
+	r.net.set(func(n *fakeNetwork) {
+		n.health = Health{Failing: []string{"open5gs-amfd.service"}, Detail: "not active"}
+	})
+	r.run(2*time.Second, r.beats(func(h *Heartbeat) { h.Eligible = false }))
+	r.wantRole(RoleActive) // the peer cannot take over
+	r.run(2*time.Second, r.beats(func(h *Heartbeat) { h.HealthDemoted = true }))
+	r.wantRole(RoleActive) // FlapHold
+	r.run(2*time.Second, r.beats(nil))
+	r.wantRole(RoleFault)
+	if r.net.count("release") != 1 || r.net.count("kill") != 0 {
+		t.Fatalf("D4 must release: %v", r.net.Calls())
+	}
+	if hb := r.c.heartbeat(); !hb.Released || !hb.HealthDemoted {
+		t.Fatalf("heartbeat %+v: want released, health-demoted", hb)
+	}
+	m := newRig(t, activeAt(2))
+	m.c.mu.Lock()
+	m.c.st.Maintenance = true
+	m.c.mu.Unlock()
+	m.net.set(func(n *fakeNetwork) { n.health = Health{Failing: []string{"x"}} })
+	m.run(5*time.Second, m.beats(nil))
+	m.wantRole(RoleActive)
+}
+
+// T25 / V5: FRR stopped on the active in maintenance for 2 min: the
+// readings are unknown, the watchdogs keep being fed, nothing demotes.
+// Outside maintenance the unknown readings are a D4 matter after UnitFail.
+func TestOSPFUnknownOnActive(t *testing.T) {
+	r := newRig(t, activeAt(2))
+	r.c.mu.Lock()
+	r.c.st.Maintenance = true
+	r.c.mu.Unlock()
+	r.net.set(func(n *fakeNetwork) { n.routingErr = errors.New("vtysh: connection refused") })
+	for range 1200 {
+		r.clk.Advance(100 * time.Millisecond)
+		r.deliver(r.peerHB(nil), nil)
+		r.tick()
+		r.c.supervise()
+		if wd := r.c.Status().Watchdog; !wd.Feeding {
+			t.Fatalf("the watchdogs starved with FRR stopped: %s", wd.Starved)
+		}
+	}
+	r.wantRole(RoleActive)
+	r.net.set(func(n *fakeNetwork) { n.routingErr = nil })
+	r.run(time.Second, r.beats(nil))
+
+	o := newRig(t, activeAt(2))
+	o.run(time.Second, o.beats(nil)) // FRR ran: the pair identity is known
+	o.net.set(func(n *fakeNetwork) { n.routingErr = errors.New("vtysh: connection refused") })
+	o.run(59*time.Second, o.beats(nil))
+	o.wantRole(RoleActive)
+	o.run(3*time.Second, o.beats(nil))
+	if o.c.Role() == RoleActive || o.net.count("release") != 1 {
+		t.Fatalf("OSPF unknown for UnitFail must be D4 (release): %v", o.net.Calls())
+	}
+}
+
+// V1: the active's own router-LSA must carry its floating /32s at exactly
+// 60000 - term; the reconcile restores it (logged, alerted); if it stays
+// wrong for 30 s it is critical (D4).
+func TestOwnCostInvariant(t *testing.T) {
+	var logs bytes.Buffer
+	r := newRig(t, activeAt(2))
+	r.c.log = slog.New(slog.NewTextHandler(&logs, nil))
+	r.run(time.Second, r.beats(nil))
+	r.selfW(func(n *wnode) { n.cost = 10 }) // FRR restarted with a default cost
+	r.run(6*time.Second, r.beats(nil))
+	if got := r.w.get(r.cfg.Node.Transit).cost; got != FloatingCost(2) {
+		t.Fatalf("the reconcile did not restore the cost: %d", got)
+	}
+	if !strings.Contains(logs.String(), "floating OSPF cost corrected") {
+		t.Fatalf("the correction was not logged:\n%s", logs.String())
+	}
+	r.wantRole(RoleActive)
+	// FRR keeps announcing the wrong cost: critical after 30 s.
+	r.net.set(func(n *fakeNetwork) { n.onActivate = func(int) { r.selfW(func(w *wnode) { w.cost = 10 }) } })
+	r.selfW(func(n *wnode) { n.cost = 10 })
+	r.run(25*time.Second, r.beats(nil))
+	r.wantRole(RoleActive)
+	if !r.hasAlert("own-cost") {
+		t.Fatal("no own-cost alert")
 	}
 	r.run(10*time.Second, r.beats(nil))
-	r.wantRole(RoleFault)
-	r.net.set(func(n *fakeNetwork) { delete(n.applyErr, RoleFault); n.health = Health{OK: true} })
-	r.setChrony(false) // no liveness promotion meanwhile: neither node has been active for a while
-	r.run(6*time.Second, r.beats(nil))
-	if hb := r.c.heartbeat(); !hb.Released || hb.Unclean {
-		t.Fatalf("heartbeat %+v: want released once the retry succeeded", hb)
+	if r.c.Role() == RoleActive || r.net.count("release") != 1 {
+		t.Fatalf("a wrong own cost for 30 s must be D4 (release): %v", r.net.Calls())
 	}
-	r.run(6*time.Second, r.beats(nil))
-	r.wantRole(RoleStandby)
 }
 
-// Rule 4: FAULT returns to STANDBY once healthy.
-func TestFaultBackToStandby(t *testing.T) {
+// S1: a STANDBY with a floating address kills at once; again within a
+// minute: FAULT.
+func TestS1Leftover(t *testing.T) {
 	r := newRig(t)
-	r.net.set(func(n *fakeNetwork) { n.health = Health{Detail: "mariadb down"} })
 	r.run(time.Second, r.beats(activePeer(1)))
-	r.wantRole(RoleFault)
-	if st := r.c.Status(); !strings.Contains(st.LastTransition.Reason, "mariadb down") {
-		t.Fatalf("transition %+v", st.LastTransition)
+	r.net.set(func(n *fakeNetwork) { n.local = slices.Clone(testFloating) })
+	r.run(200*time.Millisecond, r.beats(activePeer(1)))
+	if r.net.count("kill") != 1 || !r.hasAlert("floating-outside-active") {
+		t.Fatalf("S1 must kill and alert: %v", r.net.Calls())
 	}
-	r.net.set(func(n *fakeNetwork) { n.health = Health{OK: true} })
-	r.run(time.Second, r.beats(activePeer(1)))
+	r.wantRole(RoleStandby)
+	r.net.set(func(n *fakeNetwork) { n.local = slices.Clone(testFloating) })
+	r.run(200*time.Millisecond, r.beats(activePeer(1)))
+	r.wantRole(RoleFault)
+}
+
+// Minor 2: after a reboot this node's own router-LSA from the previous boot
+// (stubs included) is still in the database until FRR re-originates it.
+// S1 ignores it; a stub in an LSA originated after the addresses were gone
+// counts (10 s on).
+func TestS1IgnoresOwnStaleLSA(t *testing.T) {
+	r := newRig(t, withState(persisted{Term: 2, DataTerm: 2, ServedTerm: 2}))
+	r.peerW(func(n *wnode) { n.cost = FloatingCost(3) }) // the peer took over
+	t0 := r.clk.Now()
+	stale := func() {
+		r.selfW(func(n *wnode) { n.cost, n.age = FloatingCost(2), 400+int(r.clk.Now().Sub(t0).Seconds()) })
+	}
+	stale()
+	for range 200 { // 20 s: the stale copy ages
+		r.clk.Advance(100 * time.Millisecond)
+		stale()
+		r.deliver(r.peerHB(activePeer(3)), nil)
+		r.tick()
+	}
+	if r.net.count("kill") != 0 {
+		t.Fatalf("S1 fired on the node's own stale router-LSA: %v", r.net.Calls())
+	}
+	// FRR originates a new LSA that still carries the stubs: S1.
+	r.selfW(func(n *wnode) { n.age = 0 })
+	r.run(200*time.Millisecond, r.beats(activePeer(3)))
+	if r.net.count("kill") != 1 {
+		t.Fatalf("S1 must fire on stubs originated after the addresses were gone: %v", r.net.Calls())
+	}
+}
+
+// V3: S1 stays silent while PROMOTING, during a release and in the 10 s
+// after it, while this node's LSA still shows the stubs (LSA throttle).
+func TestS1SilentAroundTransitions(t *testing.T) {
+	r := newRig(t, activeAt(2))
+	r.run(time.Second, r.beats(nil))
+	resp := make(chan response, 1)
+	r.c.handle(request{kind: "switchover", reply: resp})
+	if got := <-resp; !got.Accepted {
+		t.Fatalf("switchover refused: %s", got.Reason)
+	}
+	r.settle()
+	released := r.clk.Now()
+	// FRR withdraws the stubs only ~5 s later.
+	r.selfW(func(n *wnode) { n.cost, n.age = FloatingCost(2), 1 })
+	for range 80 {
+		r.clk.Advance(100 * time.Millisecond)
+		r.selfW(func(n *wnode) { n.age = 1 + int(r.clk.Now().Sub(released).Seconds()) })
+		r.deliver(r.peerHB(nil), nil)
+		r.tick()
+	}
+	r.selfW(func(n *wnode) { n.cost = 0 })
+	r.run(5*time.Second, r.beats(nil))
+	if r.net.count("kill") != 0 {
+		t.Fatalf("S1 fired around a release: %v", r.net.Calls())
+	}
 	r.wantRole(RoleStandby)
 }
 
-// A promotion that fails is undone: FAULT, then standby again.
-func TestPromotionFailureUndone(t *testing.T) {
-	r := newRig(t)
-	r.data.set(func(d *fakeData) { d.promoteErr = errTest })
-	r.deliver(r.peerHB(func(h *Heartbeat) { h.Term, h.Released = 1, true }), nil)
-	r.tick()
-	r.wantRole(RoleFault)
-	calls := r.net.Calls()
-	if indexOf(calls, "apply:active:5") >= 0 || calls[len(calls)-1] != "apply:fault:10" {
-		t.Fatalf("network calls %v: want nothing started, the fault role applied", calls)
+// Critic scenario: a stale node (its data term below the newest served
+// term) never promotes; its follow failure asks for a re-seed, archived
+// first.
+func TestStaleNodeCannotPromote(t *testing.T) {
+	r := newRig(t, withState(persisted{Term: 1, DataTerm: 1, ServedTerm: 1}))
+	r.peerW(func(n *wnode) { n.cost = FloatingCost(3) })
+	r.data.set(func(d *fakeData) { d.followErr = ErrNeedsReseed })
+	r.run(2*time.Second, r.beats(activePeer(3)))
+	if st := r.c.Status(); st.Eligible || !strings.Contains(st.NotEligible, "re-seed") {
+		t.Fatalf("a stale node is eligible: %+v", st.NotEligible)
 	}
-	r.run(6*time.Second, r.beats(func(h *Heartbeat) { h.Term = 1 }))
+	r.run(6*time.Second, r.beats(activePeer(3)))
+	if r.data.count("archive") != 1 || r.c.heartbeat().NeedReseed == 0 {
+		t.Fatalf("archive then re-seed request expected: %v", r.data.Calls())
+	}
+	r.peerW(func(n *wnode) { n.attached = false })
+	r.run(time.Minute, nil)
 	r.wantRole(RoleStandby)
-}
-
-// Rule 5: dual active: the lower term demotes; on a tie, node b.
-func TestDualActive(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		self, peer uint64
-		b, demotes bool
-	}{
-		{"lower term demotes", 3, 5, false, true},
-		{"higher term stays", 5, 3, true, false},
-		{"tie: b demotes", 4, 4, true, true},
-		{"tie: a stays", 4, 4, false, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			opts := []rigOpt{withMarker(), withState(persisted{Term: tc.self, LastActive: true})}
-			if tc.b {
-				opts = append(opts, asNodeB())
-			}
-			r := newRig(t, opts...)
-			r.run(200*time.Millisecond, r.beats(activePeer(tc.peer)))
-			if tc.demotes {
-				r.wantRole(RoleStandby)
-				return
-			}
-			r.wantRole(RoleActive)
-			// The loser, a standby now, was primary at its term: re-seeded.
-			r.run(6*time.Second, r.beats(func(h *Heartbeat) { h.Term, h.NeedReseed = tc.peer, tc.peer }))
-			r.waitAsync()
-			if n := r.data.count("reseed"); n != 1 {
-				t.Fatalf("re-seeded the loser %d times, want 1", n)
-			}
-		})
+	if r.data.count("promote") != 0 {
+		t.Fatal("a stale node promoted")
 	}
 }
 
-func TestMaintenanceFreezesSelfDemotion(t *testing.T) {
-	r := newRig(t, withMarker())
-	r.c.setMaintenance(true)
-	r.net.set(func(n *fakeNetwork) { n.ospf.Full = false; n.health = Health{Failing: []string{"open5gs-mmed"}} })
-	r.run(time.Minute, r.beats(nil))
+// The archive fails: no re-seed request, a critical alert.
+func TestArchiveFailureNoReseed(t *testing.T) {
+	r := newRig(t, withState(persisted{Term: 1, DataTerm: 1, ServedTerm: 1}))
+	r.data.set(func(d *fakeData) { d.followErr, d.archiveErr = ErrNeedsReseed, errors.New("disk full") })
+	r.run(6*time.Second, r.beats(activePeer(3)))
+	if r.c.heartbeat().NeedReseed != 0 || !r.hasAlert("archive-failed") {
+		t.Fatal("a failed archive must not ask for a re-seed, and must alert")
+	}
+}
+
+// V2: a term heard only PROMOTING (an aborted promotion) raises the next
+// term but is not "newest known".
+func TestPromotingTermNotServed(t *testing.T) {
+	r := newRig(t, withState(persisted{Term: 1, DataTerm: 1, ServedTerm: 1}))
+	r.run(time.Second, r.beats(func(h *Heartbeat) { h.Role, h.Term = RolePromoting, 5 }))
+	r.run(time.Second, r.beats(func(h *Heartbeat) { h.Role, h.Term = RoleStandby, 5 }))
+	st := r.c.Status()
+	if st.ServedTerm != 1 || !st.Eligible {
+		t.Fatalf("served term %d, eligible %t (%s)", st.ServedTerm, st.Eligible, st.NotEligible)
+	}
+	r.peerW(func(n *wnode) { n.lsa = false })
+	r.until(90*time.Second, nil, isActive(r))
 	r.wantRole(RoleActive)
+	if r.c.Term() != 6 {
+		t.Fatalf("term %d, want 6 (above the aborted 5)", r.c.Term())
+	}
 }
 
-func TestMaintenanceFromPeer(t *testing.T) {
-	r := newRig(t)
-	r.deliver(r.peerHB(func(h *Heartbeat) { h.Maint, h.MaintVer = true, 3 }), nil)
+// V1: a cost only counts as a term from the unheard peer and within the
+// newest known term + 100; the old default 10 is ignored with an alert.
+func TestCostDerivedTerms(t *testing.T) {
+	r := newRig(t, withState(persisted{Term: 1, DataTerm: 1, ServedTerm: 1}))
+	r.peerW(func(n *wnode) { n.cost, n.attached = 10, false })
+	r.run(2*time.Second, nil)
+	if st := r.c.Status(); st.ServedTerm != 1 || !r.hasAlert("implausible-cost") {
+		t.Fatalf("cost 10 must be ignored with an alert: served %d, alerts %v", st.ServedTerm, st.Alerts)
+	}
+	r.peerW(func(n *wnode) { n.cost = FloatingCost(7) })
+	r.run(2*time.Second, nil)
+	if st := r.c.Status(); st.ServedTerm != 7 || st.Eligible {
+		t.Fatalf("a plausible term carried by the peer's stubs served: served %d, eligible %t", st.ServedTerm, st.Eligible)
+	}
+	// Heard, the peer's own term wins over its cost.
+	h := newRig(t, withState(persisted{Term: 1, DataTerm: 1, ServedTerm: 1}))
+	h.peerW(func(n *wnode) { n.cost = FloatingCost(9) })
+	h.run(2*time.Second, h.beats(nil))
+	if st := h.c.Status(); st.ServedTerm != 1 {
+		t.Fatalf("a heard standby's stubs counted as a term: %d", st.ServedTerm)
+	}
+}
+
+// Data-term event 4 and the quick crash after a switchover: the released
+// node follows its successor's term and can take over again at once.
+func TestDataTermAfterSwitchover(t *testing.T) {
+	r := newRig(t, activeAt(2))
+	r.run(time.Second, r.beats(nil))
+	resp := make(chan response, 1)
+	r.c.handle(request{kind: "switchover", reply: resp})
+	<-resp
+	r.settle()
+	r.run(time.Second, r.beats(nil))
+	r.wantRole(RoleStandby)
+	r.peerW(func(n *wnode) { n.cost = FloatingCost(3) })
+	r.run(time.Second, r.beats(activePeer(3)))
+	if st := r.c.Status(); st.DataTerm != 3 || st.ServedTerm != 3 || !st.Eligible {
+		t.Fatalf("after the successor took term 3: %+v (%s)", st, st.NotEligible)
+	}
+	// The successor crashes at once.
+	r.peerW(func(n *wnode) { n.attached = false })
+	if !r.until(12*time.Second, nil, isActive(r)) {
+		r.wantRole(RoleActive)
+	}
+	if r.c.Term() != 4 {
+		t.Fatalf("term %d", r.c.Term())
+	}
+}
+
+// Data-term event 3: caught-up replication from the active of a newer
+// term.
+func TestDataTermFromFollow(t *testing.T) {
+	r := newRig(t, withState(persisted{Term: 2, DataTerm: 2, ServedTerm: 2}))
+	r.peerW(func(n *wnode) { n.cost = FloatingCost(3) })
+	r.run(6*time.Second, r.beats(activePeer(3)))
+	if st := r.c.Status(); st.DataTerm != 3 || !st.Eligible {
+		t.Fatalf("data term %d after a caught-up follow (%s)", st.DataTerm, st.NotEligible)
+	}
+}
+
+// A promotion aborted by the fresh LSDB check (X lost after the databases
+// were promoted) goes back to STANDBY, archives and asks for a re-seed.
+func TestPromotionAbortedOnFreshX(t *testing.T) {
+	r := standbyBehind(t)
+	r.peerW(func(n *wnode) { n.attached = false })
+	r.blk.block("promote")
+	if !r.until(12*time.Second, nil, func() bool { return r.c.Role() == RolePromoting }) {
+		r.wantRole(RolePromoting)
+	}
+	r.peerW(func(n *wnode) { n.attached = true }) // the old active is back in the LSDB
+	r.blk.release("promote")
+	r.settle()
+	r.tick()
+	r.wantRole(RoleStandby)
+	if r.net.count("guard:false") != 0 || r.net.count("activate") != 0 {
+		t.Fatalf("an aborted promotion took the service: %v", r.net.Calls())
+	}
+	r.run(time.Second, nil)
+	if r.data.count("archive") != 1 {
+		t.Fatalf("no archive/re-seed request after the databases were promoted: %v", r.data.Calls())
+	}
+}
+
+// A promotion that fails gives everything up (kill) and is FAULT.
+func TestPromotionFailureKills(t *testing.T) {
+	r := standbyBehind(t)
+	r.net.set(func(n *fakeNetwork) { n.errs["activate:59998"] = errors.New("networkd did not settle") })
+	r.peerW(func(n *wnode) { n.cost = 0 })
+	r.wantFault(8*time.Second, r.beats(releasedPeer(1)))
+	if r.net.count("kill") != 1 {
+		t.Fatalf("a failed promotion must kill: %v", r.net.Calls())
+	}
+	r.run(time.Minute, r.beats(releasedPeer(1)))
+	r.wantRole(RoleFault) // PromoteHold: no retry every few seconds
+	if r.data.count("promote") != 1 {
+		t.Fatalf("retried a failed promotion within the hold: %v", r.data.Calls())
+	}
+	r.run(70*time.Second, r.beats(releasedPeer(1)))
+	if r.c.Role() == RoleFault {
+		t.Fatalf("still FAULT after the hold: %s", r.c.Status().Detail)
+	}
+}
+
+// Maintenance freezes Gone by loss, but a release (the switchover) still
+// promotes; a newer change wins on both nodes.
+func TestMaintenance(t *testing.T) {
+	r := standbyBehind(t)
+	r.deliver(r.peerHB(func(h *Heartbeat) { activePeer(1)(h); h.Maint, h.MaintVer = true, 3 }), nil)
 	if !r.c.Status().Maintenance {
 		t.Fatal("the peer's newer maintenance change was not adopted")
 	}
-	// An older change does not win.
-	r.deliver(r.peerHB(func(h *Heartbeat) { h.Maint, h.MaintVer = false, 2 }), nil)
+	r.deliver(r.peerHB(func(h *Heartbeat) { activePeer(1)(h); h.Maint, h.MaintVer = false, 2 }), nil)
 	if !r.c.Status().Maintenance {
 		t.Fatal("an older change won")
 	}
-	// A local change outranks the peer's.
-	r.c.setMaintenance(false)
+	r.peerW(func(n *wnode) { n.attached = false })
+	r.run(20*time.Second, nil)
+	r.wantRole(RoleStandby)
+	r.peerW(func(n *wnode) { n.attached, n.cost = true, 0 })
+	maint := func(h *Heartbeat) { releasedPeer(1)(h); h.Maint, h.MaintVer = true, 3 }
+	if !r.until(10*time.Second, r.beats(maint), isActive(r)) {
+		r.wantRole(RoleActive)
+	}
+	r.c.mu.Lock()
+	r.c.setMaintenanceLocked(false, r.clk.Now())
+	r.c.mu.Unlock()
 	if hb := r.c.heartbeat(); hb.Maint || hb.MaintVer != 4 {
 		t.Fatalf("heartbeat maint %t ver %d, want off at 4", hb.Maint, hb.MaintVer)
 	}
-	// A switchover still works in maintenance (2a).
-	r.c.setMaintenance(true)
-	r.deliver(r.peerHB(func(h *Heartbeat) { h.Term, h.Released, h.Maint, h.MaintVer = 1, true, true, 5 }), nil)
+}
+
+// A switchover is accepted only on the active, towards a peer that can
+// take over; in maintenance too.
+func TestSwitchoverChecks(t *testing.T) {
+	r := standbyBehind(t)
+	r.c.mu.Lock()
+	ok, why := r.c.switchoverCheckLocked(r.clk.Now())
+	r.c.mu.Unlock()
+	if ok || !strings.Contains(why, "not active") {
+		t.Fatalf("standby accepted a switchover (%s)", why)
+	}
+	a := newRig(t, activeAt(2))
+	a.run(time.Second, a.beats(func(h *Heartbeat) { h.CaughtUp = false }))
+	a.c.mu.Lock()
+	ok, why = a.c.switchoverCheckLocked(a.clk.Now())
+	a.c.mu.Unlock()
+	if ok || !strings.Contains(why, "cannot take over") {
+		t.Fatalf("switchover towards a peer that is behind (%s)", why)
+	}
+	a.c.mu.Lock()
+	a.c.st.Maintenance = true
+	a.c.mu.Unlock()
+	a.run(time.Second, a.beats(nil))
+	resp := make(chan response, 1)
+	a.c.handle(request{kind: "switchover", reply: resp})
+	if got := <-resp; !got.Accepted {
+		t.Fatalf("switchover refused in maintenance: %s", got.Reason)
+	}
+	a.settle()
+	a.tick()
+	a.wantRole(RoleStandby)
+	if hb := a.c.heartbeat(); !hb.Released {
+		t.Fatal("the switchover did not release")
+	}
+	calls := a.net.Calls()
+	if indexOf(calls, "release") < 0 || a.data.count("demote") == 0 {
+		t.Fatalf("release mode: %v %v", calls, a.data.Calls())
+	}
+}
+
+// Forced commands: promote --force overrides E but not X unless
+// --override-routing with the typed confirmation; release --force kills
+// when the peer cannot take over. Each is audited.
+func TestForcedCommands(t *testing.T) {
+	r := newRig(t, withState(persisted{Term: 1, DataTerm: 1, ServedTerm: 3}))
+	r.peerW(func(n *wnode) { n.cost = FloatingCost(3) })
+	r.run(time.Second, nil)
+	force := func(f ForceRequest, kind string) response {
+		resp := make(chan response, 1)
+		r.c.handle(request{kind: kind, force: &forceRequest{ForceRequest: f, kind: kind}, reply: resp})
+		return <-resp
+	}
+	if got := force(ForceRequest{Force: true}, "promote"); got.Accepted {
+		t.Fatal("promote --force overrode X")
+	}
+	if got := force(ForceRequest{Force: true, OverrideRouting: true}, "promote"); got.Accepted {
+		t.Fatal("--override-routing without the confirmation")
+	}
+	got := force(ForceRequest{Force: true, OverrideRouting: true, Confirm: OverrideConfirm}, "promote")
+	if !got.Accepted || !strings.Contains(got.Reason, "WARNING: data term") {
+		t.Fatalf("forced promotion: %+v", got)
+	}
+	r.settle()
 	r.tick()
 	r.wantRole(RoleActive)
-}
-
-// A standby clears its re-seed flag when the active acknowledges it.
-func TestReseedAcknowledged(t *testing.T) {
-	r := newRig(t, withMarker(), withState(persisted{Term: 3}))
-	if hb := r.c.heartbeat(); hb.NeedReseed != 3 {
-		t.Fatalf("a resumed active must need a re-seed later: %d", hb.NeedReseed)
+	if r.c.Term() != 4 {
+		t.Fatalf("term %d, want 4", r.c.Term())
 	}
-	resp := make(chan response, 1)
-	r.run(time.Second, r.beats(nil))
-	r.c.handle(context.Background(), request{kind: "switchover", reply: resp})
-	<-resp
-	r.wantRole(RoleStandby)
-	r.deliver(r.peerHB(func(h *Heartbeat) { h.Role, h.Term, h.Reseeded = RoleActive, 4, 2 }), nil)
-	if r.c.heartbeat().NeedReseed != 3 {
-		t.Fatal("cleared by an acknowledgement of another term")
+	got = force(ForceRequest{Force: true}, "release")
+	if !got.Accepted || !strings.Contains(got.Reason, "killing") {
+		t.Fatalf("forced release without a peer: %+v", got)
 	}
-	r.deliver(r.peerHB(func(h *Heartbeat) { h.Role, h.Term, h.Reseeded = RoleActive, 4, 3 }), nil)
-	if r.c.heartbeat().NeedReseed != 0 {
-		t.Fatal("not cleared by the acknowledgement")
-	}
-	if st, _ := loadState(r.cfg.StateFile); st.NeedReseed != 0 {
-		t.Fatal("the cleared flag is not persisted")
+	b, _ := os.ReadFile(r.cfg.AuditFile)
+	if n := strings.Count(string(b), "\n"); n != 4 {
+		t.Fatalf("audit lines %d, want 4:\n%s", n, b)
 	}
 }
 
-// The standby follows the active peer.
-func TestFollowOnStandby(t *testing.T) {
-	r := newRig(t)
-	r.run(11*time.Second, r.beats(activePeer(1)))
-	r.waitAsync()
-	if n := r.data.count("follow"); n < 2 {
-		t.Fatalf("followed %d times in 11 s, want every reconcile", n)
-	}
-	if r.data.count("reseed") != 0 {
-		t.Fatal("a standby never re-seeds")
-	}
-}
-
-// T12: heartbeats with a bad MAC: FAULT and a flag, never fencing, never a
-// promotion; the active keeps serving.
-func TestBadMACNeverFences(t *testing.T) {
+func TestBadPeerIsFaultNeverLost(t *testing.T) {
 	other := []byte("ffffffffffffffffffffffffffffffff")
-	r := newRig(t)
-	r.run(time.Second, r.beats(activePeer(1)))
+	r := standbyBehind(t)
 	r.run(time.Minute, func() bool { r.deliver(r.peerHB(activePeer(1)), other); return true })
 	r.wantRole(RoleFault)
 	if st := r.c.Status(); !st.Peer.BadMAC || st.Peer.Lost {
 		t.Fatalf("peer view %+v: want bad MAC, not lost", st.Peer)
 	}
-	// Good heartbeats again: standby.
 	r.run(10*time.Second, r.beats(activePeer(1)))
 	r.wantRole(RoleStandby)
 
-	ra := newRig(t, withMarker())
-	ra.run(time.Minute, func() bool { ra.deliver(ra.peerHB(nil), other); return true })
-	ra.wantRole(RoleActive)
-	if !ra.c.Status().Peer.BadMAC {
-		t.Fatal("the active must flag the bad MAC")
-	}
-}
+	w := newRig(t)
+	w.run(5*time.Second, w.beats(func(h *Heartbeat) { h.Node = "a" }))
+	w.wantRole(RoleFault)
 
-// A peer that claims this node's id is misconfigured: FAULT, no fencing.
-func TestWrongPeerIDIsFault(t *testing.T) {
-	r := newRig(t)
-	r.run(30*time.Second, r.beats(func(h *Heartbeat) { h.Node = "a" }))
-	r.wantRole(RoleFault)
-	if d := r.c.Status().Detail; !strings.Contains(d, "misconfigured") {
-		t.Fatalf("detail %q", d)
+	// Another protocol version: alive, bad, alerted.
+	v := newRig(t)
+	payload := []byte(`{"node":"b","boot":"x","seq":1}`)
+	v1 := append(append([]byte("EO5H\x01"), wireMACv(testKey, 1, payload)...), payload...)
+	for range 20 {
+		v.clk.Advance(100 * time.Millisecond)
+		v.c.receive(pathLink, v.c.paths[pathLink].peer.Addr(), v1)
+		v.tick()
+	}
+	v.wantRole(RoleFault)
+	if !v.hasAlert("bad-peer") || v.c.Status().Peer.Lost {
+		t.Fatal("a peer of another protocol version must be alive but bad, alerted")
 	}
 }
 
@@ -443,7 +812,7 @@ func TestHeartbeatReplayAndBootID(t *testing.T) {
 	}
 	dup := hb
 	dup.Term = 7
-	r.deliver(dup, nil, pathLink) // the same sequence again on the same path
+	r.deliver(dup, nil, pathLink)
 	if r.c.peer.hb.Term != 1 {
 		t.Fatal("a duplicate sequence was accepted")
 	}
@@ -460,7 +829,6 @@ func TestHeartbeatReplayAndBootID(t *testing.T) {
 	}
 }
 
-// Datagrams from another address are ignored, even with the right key.
 func TestHeartbeatFromStrangerIgnored(t *testing.T) {
 	r := newRig(t)
 	pkt, _ := seal(testKey, r.peerHB(nil))
@@ -470,10 +838,8 @@ func TestHeartbeatFromStrangerIgnored(t *testing.T) {
 	}
 }
 
-// The status file is complete and written atomically.
 func TestStatusFile(t *testing.T) {
-	r := newRig(t)
-	r.run(time.Second, r.beats(activePeer(3)))
+	r := standbyBehind(t)
 	r.c.publish()
 	b, err := os.ReadFile(r.cfg.StatusFile)
 	if err != nil {
@@ -483,36 +849,13 @@ func TestStatusFile(t *testing.T) {
 	if err := json.Unmarshal(b, &st); err != nil {
 		t.Fatal(err)
 	}
-	if st.Node != "a" || st.Role != RoleStandby || st.Peer.Role != RoleActive || st.Peer.Term != 3 ||
-		st.Peer.Management != "192.0.2.2" || st.Peer.SeenLink.IsZero() || st.Peer.SeenMgmt.IsZero() || st.Updated.IsZero() {
+	if st.Node != "a" || st.Role != RoleStandby || st.Peer.Role != RoleActive || st.Peer.Term != 1 || !st.Peer.IdentityOK ||
+		!st.Routing.Attached || !st.Routing.PeerHolds || st.Routing.Exclusive || st.Routing.Upstream != testUpstream.String() ||
+		st.Cost != CostStandby || st.Updated.IsZero() {
 		t.Fatalf("status %+v", st)
 	}
 	if fi, _ := os.Stat(r.cfg.StatusFile); fi.Mode().Perm() != 0o640 {
 		t.Fatalf("status file mode %v", fi.Mode().Perm())
-	}
-}
-
-// A switchover is accepted only on the active, towards a ready peer.
-func TestSwitchoverChecks(t *testing.T) {
-	r := newRig(t)
-	r.run(time.Second, r.beats(activePeer(1)))
-	if ok, why := r.c.switchoverCheck(); ok || !strings.Contains(why, "not active") {
-		t.Fatalf("standby accepted a switchover (%s)", why)
-	}
-	ra := newRig(t, withMarker())
-	ra.run(time.Second, ra.beats(func(h *Heartbeat) { h.OSPF.Full = false }))
-	if ok, why := ra.c.switchoverCheck(); ok || !strings.Contains(why, "cannot take over") {
-		t.Fatalf("switchover towards a peer that cannot serve (%s)", why)
-	}
-	ra.run(time.Second, ra.beats(nil))
-	resp := make(chan response, 1)
-	ra.c.handle(context.Background(), request{kind: "switchover", reply: resp})
-	if got := <-resp; !got.Accepted {
-		t.Fatalf("switchover refused: %s", got.Reason)
-	}
-	ra.wantRole(RoleStandby)
-	if hb := ra.c.heartbeat(); !hb.Released {
-		t.Fatal("the switchover did not release")
 	}
 }
 
@@ -526,6 +869,8 @@ func TestComparePosition(t *testing.T) {
 		{Position{MariaDB: "0-1-10,1-1-5"}, Position{MariaDB: "0-2-10,1-2-6"}, -1},
 		{Position{MariaDB: "0-1-10,1-1-7"}, Position{MariaDB: "0-2-11,1-2-6"}, 0},
 		{Position{MariaDB: "0-1-10", Mongo: ts(5)}, Position{MariaDB: "0-1-10", Mongo: ts(4)}, 1},
+		{Position{Mongo: ts(5), MongoInc: 2}, Position{Mongo: ts(5), MongoInc: 3}, -1},
+		{Position{Mongo: ts(4), MongoTerm: 3}, Position{Mongo: ts(5), MongoTerm: 2}, 1},
 		{Position{}, Position{MariaDB: "0-1-1"}, -1},
 		{Position{}, Position{}, 0},
 	} {
@@ -537,66 +882,42 @@ func TestComparePosition(t *testing.T) {
 
 func TestDefaultsFilled(t *testing.T) {
 	r := newRig(t)
-	if r.cfg.Timers != DefaultTimers() || r.cfg.Port != HeartbeatPort {
+	if r.cfg.Port != HeartbeatPort || r.cfg.Timers.Confirm != 6*time.Second || r.cfg.Timers.PeerLost != 3*time.Second {
 		t.Fatalf("timers %+v port %d", r.cfg.Timers, r.cfg.Port)
 	}
 	if !slices.Equal(r.c.restartCounterNFs(), []string{"mme", "sgwc", "smf"}) {
 		t.Fatalf("restart counter NFs %v", r.c.restartCounterNFs())
 	}
+	a, _ := testNodes()
+	a.UpstreamRID = netip.Addr{}
+	if _, err := New(Config{Node: a, Key: testKey, Actions: Actions{Network: r.net, Data: r.data}, BootID: "x"}); err == nil ||
+		!strings.Contains(err.Error(), "upstream_rid") {
+		t.Fatalf("no upstream router ID accepted: %v", err)
+	}
 }
 
-// The databases are kept in the role's mode on every reconcile, not only at
-// the transitions: a MariaDB restarted on the active node comes back
-// read-only (the drop-in's default), and the next reconcile (within the
-// reconcile interval) turns it writable again. A change is logged each time,
-// a failure once.
+// The databases are kept in the role's mode on every reconcile.
 func TestEnforceDatabaseRoleEveryReconcile(t *testing.T) {
 	var logs bytes.Buffer
-	r := newRig(t, withMarker(), withState(persisted{Term: 2, LastActive: true, Cost: CostNormal}))
+	r := newRig(t, activeAt(2))
 	r.c.log = slog.New(slog.NewTextHandler(&logs, nil))
-	r.wantRole(RoleActive)
-	enforced := func() []Role {
-		r.data.mu.Lock()
-		defer r.data.mu.Unlock()
-		return append([]Role(nil), r.data.enforced...)
+	enforced := func(d *fakeData) []Role {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return slices.Clone(d.enforced)
 	}
 	r.run(11*time.Second, r.beats(nil))
-	got := enforced()
-	if len(got) < 2 {
-		t.Fatalf("enforced %v in 11 s, want every reconcile (5 s)", got)
+	if got := enforced(r.data); len(got) < 2 || slices.ContainsFunc(got, func(x Role) bool { return x != RoleActive }) {
+		t.Fatalf("enforced %v in 11 s on the active", got)
 	}
-	for _, role := range got {
-		if role != RoleActive {
-			t.Fatalf("enforced %v on the active node", got)
-		}
-	}
-	// MariaDB restarted: the next reconcile finds it read-only and fixes it.
 	r.data.set(func(d *fakeData) { d.enforceOut = []string{"MariaDB read_only turned OFF"} })
 	r.run(6*time.Second, r.beats(nil))
 	if n := strings.Count(logs.String(), "database role re-asserted"); n != 1 {
-		t.Fatalf("logged the change %d times, want once:\n%s", n, logs.String())
+		t.Fatalf("logged the change %d times, want once", n)
 	}
-	// A failure is logged once while it lasts.
-	r.data.set(func(d *fakeData) { d.enforceErr = errors.New("mariadb: connection refused") })
-	r.run(16*time.Second, r.beats(nil))
-	if n := strings.Count(logs.String(), "keeping the databases in the role's mode"); n != 1 {
-		t.Fatalf("logged the failure %d times, want once:\n%s", n, logs.String())
-	}
-	r.wantRole(RoleActive)
-
-	// A standby keeps its databases read-only the same way.
-	s := newRig(t)
+	s := standbyBehind(t)
 	s.run(11*time.Second, s.beats(activePeer(1)))
-	s.waitAsync()
-	s.data.mu.Lock()
-	sb := append([]Role(nil), s.data.enforced...)
-	s.data.mu.Unlock()
-	if len(sb) < 2 {
-		t.Fatalf("standby enforced %v in 11 s, want every reconcile", sb)
-	}
-	for _, role := range sb {
-		if role != RoleStandby && role != RoleFault {
-			t.Fatalf("standby enforced %v", sb)
-		}
+	if got := enforced(s.data); len(got) < 2 || slices.Contains(got, RoleActive) {
+		t.Fatalf("standby enforced %v", got)
 	}
 }

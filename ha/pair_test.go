@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,23 +22,58 @@ import (
 
 // Two real controllers in one process, talking over loopback UDP through a
 // relay per path (so the test can cut a path), with scaled-down timers and
-// fake network, data and fencing parts that share an observer.
+// fake network and data parts that share one OSPF world and an observer.
 
 func pairTimers() Timers {
 	return Timers{
-		Heartbeat:    25 * time.Millisecond,
-		PeerLost:     400 * time.Millisecond,
-		Liveness:     600 * time.Millisecond,
-		OSPFLoss:     700 * time.Millisecond,
-		UnitFail:     time.Second,
-		StartupGrace: 1500 * time.Millisecond,
-		Reconcile:    100 * time.Millisecond,
-		Gap:          250 * time.Millisecond,
-		Tick:         10 * time.Millisecond,
-		Sense:        25 * time.Millisecond,
-		Publish:      100 * time.Millisecond,
+		Heartbeat:       25 * time.Millisecond,
+		PeerLost:        300 * time.Millisecond,
+		Confirm:         500 * time.Millisecond,
+		PeerDetached:    1500 * time.Millisecond,
+		IsoDemote:       1500 * time.Millisecond,
+		StartupGraceA:   2 * time.Second,
+		StartupGraceB:   3 * time.Second,
+		DataGrace:       1500 * time.Millisecond,
+		UnitFail:        2 * time.Second,
+		FlapHold:        5 * time.Second,
+		Liveness:        800 * time.Millisecond,
+		OwnCostCritical: 1500 * time.Millisecond,
+		S1Settle:        500 * time.Millisecond,
+		Degraded:        5 * time.Second,
+		MaintLong:       time.Hour,
+		Reconcile:       100 * time.Millisecond,
+		Tick:            10 * time.Millisecond,
+		RoutingRead:     25 * time.Millisecond,
+		HealthRead:      100 * time.Millisecond,
+		RoutingStale:    500 * time.Millisecond,
+		HealthStale:     time.Second,
+		ReaderAttempt:   2 * time.Second,
+		LoopStale:       500 * time.Millisecond,
+		Promotion:       3 * time.Second,
+		Release:         2 * time.Second,
+		Kill:            time.Second,
+		DeadlineGrace:   300 * time.Millisecond,
+		Feed:            50 * time.Millisecond,
+		ZombieWait:      50 * time.Millisecond,
+		PromoteHold:     2 * time.Second,
+		Gap:             250 * time.Millisecond,
+		Publish:         100 * time.Millisecond,
 	}
 }
+
+// pausableClock is the real clock, except that Now blocks while paused:
+// every goroutine of the controller stops at its next reading, like a
+// paused VM.
+type pausableClock struct{ mu sync.RWMutex }
+
+func (c *pausableClock) Now() time.Time {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return time.Now()
+}
+
+func (c *pausableClock) Pause()  { c.mu.Lock() }
+func (c *pausableClock) Resume() { c.mu.Unlock() }
 
 var pairNet atomic.Int32
 
@@ -85,6 +121,8 @@ type pairNode struct {
 	net    *fakeNetwork
 	data   *fakeData
 	clock  *pausableClock
+	wd     *fakeWatchdog
+	blk    *blocker
 	cancel context.CancelFunc
 	done   chan error
 	alive  atomic.Bool
@@ -92,6 +130,7 @@ type pairNode struct {
 
 type pair struct {
 	t      *testing.T
+	w      *world
 	obs    *observer
 	a, b   *pairNode
 	relays [numPaths]*relay
@@ -140,21 +179,19 @@ func newPair(t *testing.T, s pairSetup) *pair {
 	port := freeUDPPort(t, ip(1))
 	ap := func(a netip.Addr) netip.AddrPort { return netip.AddrPortFrom(a, port) }
 	aLink, aMgmt, bLink, bMgmt, rLink, rMgmt := ip(1), ip(2), ip(3), ip(4), ip(5), ip(6)
-	p := &pair{t: t, obs: newObserver(), stopSample: make(chan struct{})}
+	w := newWorld()
+	p := &pair{t: t, w: w, obs: newObserver(w), stopSample: make(chan struct{})}
 	p.relays[pathLink] = newRelay(t, ap(rLink), ap(aLink), ap(bLink))
 	p.relays[pathMgmt] = newRelay(t, ap(rMgmt), ap(aMgmt), ap(bMgmt))
-	mp := netip.MustParseAddr
-	nodeA := hanode.Node{ID: hanode.A, Management: aMgmt, Transit: mp("198.51.100.1"), Loopback: mp("203.0.113.1"), Link: aLink,
-		Peer: hanode.Peer{ID: hanode.B, Management: rMgmt, Transit: mp("198.51.100.2"), Loopback: mp("203.0.113.2"), Link: rLink}}
-	nodeB := hanode.Node{ID: hanode.B, Management: bMgmt, Transit: mp("198.51.100.2"), Loopback: mp("203.0.113.2"), Link: bLink,
-		Peer: hanode.Peer{ID: hanode.A, Management: rMgmt, Transit: mp("198.51.100.1"), Loopback: mp("203.0.113.1"), Link: rLink}}
+	nodeA, nodeB := testNodes()
+	nodeA.Management, nodeA.Link, nodeA.Peer.Management, nodeA.Peer.Link = aMgmt, aLink, rMgmt, rLink
+	nodeB.Management, nodeB.Link, nodeB.Peer.Management, nodeB.Peer.Link = bMgmt, bLink, rMgmt, rLink
 	p.a = p.makeNode("a", nodeA, testKey, s.activeA, s.termA, port)
 	keyB := testKey
 	if s.keyB != nil {
 		keyB = s.keyB
 	}
 	p.b = p.makeNode("b", nodeB, keyB, s.activeB, s.termB, port)
-	// Fencing a node powers its VM off: its controller stops, it holds nothing.
 	p.start(p.a)
 	p.start(p.b)
 	if !s.noSampler {
@@ -170,7 +207,9 @@ func newPair(t *testing.T, s pairSetup) *pair {
 
 func (p *pair) makeNode(id string, node hanode.Node, key []byte, active bool, term uint64, port uint16) *pairNode {
 	dir := shortDir(p.t)
-	pn := &pairNode{id: id, net: newFakeNetwork(id, p.obs), data: newFakeData(), clock: &pausableClock{}}
+	blk := &blocker{}
+	pn := &pairNode{id: id, net: newFakeNetwork(id, node.Transit, p.w, p.obs, blk), data: newFakeData(blk),
+		clock: &pausableClock{}, wd: &fakeWatchdog{}, blk: blk}
 	pn.cfg = Config{
 		Node: node, Key: key,
 		Actions:           Actions{Network: pn.net, Data: pn.data},
@@ -179,6 +218,9 @@ func (p *pair) makeNode(id string, node hanode.Node, key []byte, active bool, te
 		Port:              int(port),
 		StateFile:         filepath.Join(dir, "state.json"),
 		StatusFile:        filepath.Join(dir, "status.json"),
+		AuditFile:         filepath.Join(dir, "audit.log"),
+		FaultMarker:       filepath.Join(dir, "fault-exit"),
+		LegacyFenceFile:   "-",
 		ControlSocket:     filepath.Join(dir, "control.sock"),
 		ActiveMarker:      filepath.Join(dir, "active"),
 		SocketGID:         -1,
@@ -187,8 +229,10 @@ func (p *pair) makeNode(id string, node hanode.Node, key []byte, active bool, te
 		BootID:            "boot-" + id + "-1",
 		ChronySynced:      func(context.Context) (bool, error) { return true, nil },
 		RestartCounterDir: filepath.Join(dir, "open5gs"),
+		Watchdog:          pn.wd,
+		Sysrq:             func() error { return nil },
 	}
-	if err := saveState(pn.cfg.StateFile, persisted{Term: term, LastActive: active}); err != nil {
+	if err := saveState(pn.cfg.StateFile, persisted{Term: term, DataTerm: term, ServedTerm: term, LastActive: active}); err != nil {
 		p.t.Fatal(err)
 	}
 	if active {
@@ -196,7 +240,9 @@ func (p *pair) makeNode(id string, node hanode.Node, key []byte, active bool, te
 			p.t.Fatal(err)
 		}
 		// It holds the service from before.
-		p.obs.apply(id, RoleActive)
+		p.w.set(node.Transit, func(n *wnode) { n.cost = FloatingCost(term) })
+		pn.net.set(func(n *fakeNetwork) { n.local, n.guard, n.marker = slices.Clone(testFloating), false, true })
+		p.obs.event(id, "active", node.Transit, true)
 	}
 	return pn
 }
@@ -266,12 +312,14 @@ func roles(p *pair, a, b Role) func() bool {
 	return func() bool { return p.a.c.Role() == a && p.b.c.Role() == b }
 }
 
-// steady waits until both nodes hear each other: a active, b standby.
+// steady waits until both nodes hear each other: a active, b an eligible
+// standby.
 func (p *pair) steady() {
 	p.t.Helper()
-	eventually(p.t, 3*time.Second, "a active, b standby, hearing each other", func() bool {
+	eventually(p.t, 3*time.Second, "a active, b eligible standby, hearing each other", func() bool {
 		sa, sb := p.a.c.Status(), p.b.c.Status()
-		return sa.Role == RoleActive && sb.Role == RoleStandby && sa.Peer.Role == RoleStandby && sb.Peer.Role == RoleActive && sb.Health.OK
+		return sa.Role == RoleActive && sb.Role == RoleStandby && sa.Peer.Role == RoleStandby && sb.Peer.Role == RoleActive &&
+			sb.Health.OK && sb.Eligible && sa.Peer.Eligible
 	})
 }
 
@@ -314,25 +362,32 @@ func switchover(t *testing.T, n *pairNode) SwitchoverResult {
 func TestPairT1GracefulSwitchover(t *testing.T) {
 	p := newPair(t, pairSetup{activeA: true, termA: 1})
 	p.steady()
-	// Refused on the standby.
 	if res := switchover(t, p.b); res.Accepted {
 		t.Fatal("the standby accepted a switchover")
 	}
 	if res := switchover(t, p.a); !res.Accepted {
 		t.Fatalf("switchover refused: %s", res.Reason)
 	}
-	eventually(t, 2*time.Second, "b active, a standby", roles(p, RoleStandby, RoleActive))
+	eventually(t, 3*time.Second, "b active, a standby", roles(p, RoleStandby, RoleActive))
 	if p.b.c.Term() != 2 || p.b.data.count("promote:false") != 1 {
 		t.Fatalf("b term %d data %v: want a non-forced promotion at term 2", p.b.c.Term(), p.b.data.Calls())
 	}
-	eventually(t, 2*time.Second, "b re-seeds a", func() bool { return p.b.data.count("reseed") == 1 })
+	if got := p.w.get(p.b.cfg.Node.Transit).cost; got != FloatingCost(2) {
+		t.Fatalf("b announces cost %d, want %d", got, FloatingCost(2))
+	}
+	// The released node's data term follows its successor: no re-seed.
+	eventually(t, 2*time.Second, "a eligible at data term 2", func() bool {
+		st := p.a.c.Status()
+		return st.DataTerm == 2 && st.Eligible && st.Peer.Role == RoleActive
+	})
+	if p.a.data.count("archive") != 0 || p.b.data.count("reseed") != 0 {
+		t.Fatal("a clean switchover needs no re-seed")
+	}
 	p.check()
-	// And back.
-	eventually(t, 2*time.Second, "a sees b active", func() bool { return p.a.c.Status().Peer.Role == RoleActive })
 	if res := switchover(t, p.b); !res.Accepted {
 		t.Fatalf("switchover back refused: %s", res.Reason)
 	}
-	eventually(t, 2*time.Second, "a active, b standby", roles(p, RoleActive, RoleStandby))
+	eventually(t, 3*time.Second, "a active, b standby", roles(p, RoleActive, RoleStandby))
 	if p.a.c.Term() != 3 {
 		t.Fatalf("a term %d, want 3", p.a.c.Term())
 	}
@@ -340,23 +395,23 @@ func TestPairT1GracefulSwitchover(t *testing.T) {
 	p.check()
 }
 
-// T4: the active loses OSPF Full while the peer is Full: it demotes after
-// OSPFLoss, the peer promotes on the release.
-func TestPairT4OSPFLoss(t *testing.T) {
+// T4: the active is detached from the upstream router while the peer is
+// attached: D3 kills it, the peer takes over (Gone).
+func TestPairT4Isolated(t *testing.T) {
 	p := newPair(t, pairSetup{activeA: true, termA: 1})
 	p.steady()
-	p.a.net.set(func(n *fakeNetwork) { n.ospf.Full = false })
-	time.Sleep(pairTimers().OSPFLoss / 2)
-	if p.a.c.Role() != RoleActive {
-		t.Fatalf("demoted before the OSPF-loss time: %s", p.desc())
+	p.w.set(p.a.cfg.Node.Transit, func(n *wnode) { n.attached = false })
+	time.Sleep(pairTimers().IsoDemote / 2)
+	if p.a.c.Role() != RoleActive || p.b.c.Role() != RoleStandby {
+		t.Fatalf("changed before the isolation time: %s", p.desc())
 	}
-	eventually(t, 3*time.Second, "a fault, b active", roles(p, RoleFault, RoleActive))
-	if p.b.data.count("promote:false") != 1 {
-		t.Fatalf("b data %v: want a non-forced promotion (a released)", p.b.data.Calls())
+	eventually(t, 4*time.Second, "b active", func() bool { return p.b.c.Role() == RoleActive })
+	if p.a.net.count("kill") != 1 || p.a.c.Role() == RoleActive {
+		t.Fatalf("a must have killed (D3): %s %v", p.desc(), p.a.net.Calls())
 	}
 	p.check()
-	p.a.net.set(func(n *fakeNetwork) { n.ospf.Full = true })
-	eventually(t, 2*time.Second, "a standby again", roles(p, RoleStandby, RoleActive))
+	p.w.set(p.a.cfg.Node.Transit, func(n *wnode) { n.attached = true })
+	eventually(t, 3*time.Second, "a standby again", roles(p, RoleStandby, RoleActive))
 	p.check()
 }
 
@@ -384,8 +439,25 @@ func TestPairT5OnePathLost(t *testing.T) {
 	p.check()
 }
 
-// T8: both nodes boot together: exactly one active within the liveness
-// window (the higher term, or node a on a tie).
+// Both heartbeat paths lost, the active still routed: "peer silent but
+// routed", nobody promotes.
+func TestPairSilentButRouted(t *testing.T) {
+	p := newPair(t, pairSetup{activeA: true, termA: 1})
+	p.steady()
+	p.relays[pathLink].cut(true)
+	p.relays[pathMgmt].cut(true)
+	time.Sleep(3 * time.Second)
+	if !roles(p, RoleActive, RoleStandby)() {
+		t.Fatal(p.desc())
+	}
+	if !slices.ContainsFunc(p.b.c.Status().Alerts, func(a Alert) bool { return a.Key == "peer-silent-routed" }) {
+		t.Fatal("no peer-silent-routed alert")
+	}
+	p.check()
+}
+
+// T8 (critic scenario): both nodes boot together: exactly one active,
+// after the liveness window (the higher data term, or node a on a tie).
 func TestPairT8BootTogether(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -393,7 +465,7 @@ func TestPairT8BootTogether(t *testing.T) {
 		want         string
 	}{
 		{"tie: a", 0, 0, "a"},
-		{"higher term: b", 2, 3, "b"},
+		{"higher data term: b", 2, 3, "b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			start := time.Now()
@@ -402,9 +474,10 @@ func TestPairT8BootTogether(t *testing.T) {
 			if tc.want == "b" {
 				want = roles(p, RoleStandby, RoleActive)
 			}
-			eventually(t, pairTimers().Liveness+time.Second, tc.want+" active", want)
-			if el := time.Since(start); el < pairTimers().Liveness {
-				t.Fatalf("a node promoted after %s, before the liveness window", el)
+			tm := pairTimers()
+			eventually(t, tm.Liveness+tm.Confirm+2*time.Second, tc.want+" active", want)
+			if el := time.Since(start); el < tm.Liveness+tm.Confirm {
+				t.Fatalf("a node promoted after %s, before the liveness window and Confirm", el)
 			}
 			time.Sleep(500 * time.Millisecond)
 			if !want() {
@@ -415,7 +488,7 @@ func TestPairT8BootTogether(t *testing.T) {
 	}
 }
 
-// T12: a pair key mismatch, a paused node, restarts of the peer.
+// T12: a pair key mismatch, paused nodes, restarts of the peer.
 func TestPairT12(t *testing.T) {
 	t.Run("bad MAC", func(t *testing.T) {
 		p := newPair(t, pairSetup{activeA: true, termA: 1, keyB: []byte("ffffffffffffffffffffffffffffffff")})
@@ -437,7 +510,7 @@ func TestPairT12(t *testing.T) {
 		p.relays[pathLink].dropB.Store(true)
 		p.relays[pathMgmt].dropB.Store(true)
 		p.b.clock.Pause()
-		time.Sleep(1 * time.Second)
+		time.Sleep(time.Second)
 		p.b.clock.Resume()
 		p.relays[pathLink].dropB.Store(false)
 		p.relays[pathMgmt].dropB.Store(false)
@@ -447,7 +520,8 @@ func TestPairT12(t *testing.T) {
 		}
 		p.check()
 	})
-	// The active is paused (vzdump/snapshot); it comes back; nothing happens.
+	// The active is paused (vzdump/snapshot) for less than the OSPF dead
+	// interval: it stays routed, nothing happens.
 	t.Run("active paused", func(t *testing.T) {
 		p := newPair(t, pairSetup{activeA: true, termA: 1})
 		p.steady()
@@ -462,6 +536,29 @@ func TestPairT12(t *testing.T) {
 		if !roles(p, RoleActive, RoleStandby)() {
 			t.Fatal(p.desc())
 		}
+		p.check()
+	})
+	// Critic scenario: the active is paused past the dead interval, the
+	// routers drop it, the peer takes over; the old active resumes. It
+	// re-asserts nothing and gives up (D1/D2) on its first fresh reading.
+	t.Run("old active resumes", func(t *testing.T) {
+		p := newPair(t, pairSetup{activeA: true, termA: 1, noSampler: true})
+		p.steady()
+		p.relays[pathLink].dropA.Store(true)
+		p.relays[pathMgmt].dropA.Store(true)
+		p.a.clock.Pause()
+		p.w.set(p.a.cfg.Node.Transit, func(n *wnode) { n.attached = false })
+		eventually(t, 4*time.Second, "b active", func() bool { return p.b.c.Role() == RoleActive })
+		activates := p.a.net.count("activate")
+		p.w.set(p.a.cfg.Node.Transit, func(n *wnode) { n.attached = true })
+		p.a.clock.Resume()
+		p.relays[pathLink].dropA.Store(false)
+		p.relays[pathMgmt].dropA.Store(false)
+		eventually(t, 2*time.Second, "a gave up", func() bool { return p.a.net.count("kill") == 1 })
+		if n := p.a.net.count("activate"); n != activates {
+			t.Fatalf("the resumed old active re-asserted the service %d times", n-activates)
+		}
+		eventually(t, 3*time.Second, "a standby, b active", roles(p, RoleStandby, RoleActive))
 		p.check()
 	})
 	// The standby's controller restarts with a new boot id (a reboot) and
@@ -483,7 +580,6 @@ func TestPairT12(t *testing.T) {
 				t.Fatal("a quick restart counted as a lost peer")
 			}
 		}
-		// b was never primary: a restart is no reason to re-seed it.
 		time.Sleep(300 * time.Millisecond)
 		if n := p.a.data.count("reseed"); n != 0 {
 			t.Fatalf("a re-seeded a standby that was never primary (%d)", n)
@@ -495,8 +591,8 @@ func TestPairT12(t *testing.T) {
 	})
 }
 
-// Rule 5 over the wire: both start active; the lower term (b on a tie)
-// demotes at once and is re-seeded.
+// Both start active (D1/D2 over the wire): the lower term (b on a tie)
+// kills at once; its data term follows the winner by replication.
 func TestPairDualActive(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -508,14 +604,38 @@ func TestPairDualActive(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newPair(t, pairSetup{activeA: true, activeB: true, termA: tc.termA, termB: tc.termB, noSampler: true})
-			want, winner := roles(p, RoleStandby, RoleActive), p.b
+			want, loser, term := roles(p, RoleStandby, RoleActive), p.a, tc.termB
 			if tc.winner == "a" {
-				want, winner = roles(p, RoleActive, RoleStandby), p.a
+				want, loser, term = roles(p, RoleActive, RoleStandby), p.b, tc.termA
 			}
-			eventually(t, time.Second, tc.winner+" alone active", want)
-			eventually(t, 2*time.Second, "the winner re-seeds the loser", func() bool { return winner.data.count("reseed") == 1 })
+			eventually(t, 2*time.Second, tc.winner+" alone active", want)
+			if loser.net.count("kill") != 1 {
+				t.Fatalf("the loser must kill: %v", loser.net.Calls())
+			}
+			eventually(t, 2*time.Second, "the loser's data term follows", func() bool { return loser.c.Status().DataTerm == term })
 		})
 	}
+}
+
+// A promotion that takes long keeps the watchdogs fed (inside its
+// deadline); one past its deadline is abandoned for a kill.
+func TestPairLongPromotionFeeds(t *testing.T) {
+	p := newPair(t, pairSetup{activeA: true, termA: 1})
+	p.steady()
+	p.b.blk.block("promote")
+	if res := switchover(t, p.a); !res.Accepted {
+		t.Fatalf("switchover refused: %s", res.Reason)
+	}
+	eventually(t, 3*time.Second, "b promoting", func() bool { return p.b.c.Role() == RolePromoting })
+	before, _ := p.b.wd.counts()
+	time.Sleep(1500 * time.Millisecond) // half the 3-s promotion deadline
+	after, _ := p.b.wd.counts()
+	if after-before < 10 {
+		t.Fatalf("the watchdog was fed %d times in 1.5 s of promotion", after-before)
+	}
+	p.b.blk.release("promote")
+	eventually(t, 2*time.Second, "b active: "+p.desc(), roles(p, RoleStandby, RoleActive))
+	p.check()
 }
 
 // The control socket answers its status, refuses bad requests.

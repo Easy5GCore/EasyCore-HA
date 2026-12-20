@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,7 +78,7 @@ func TestBootIDAndSeq(t *testing.T) {
 }
 
 func TestNewActions(t *testing.T) {
-	n, d := newFakeNetwork("x", nil), newFakeData()
+	n, d := newFakeNetwork("x", netip.Addr{}, newWorld(), nil, nil), newFakeData(nil)
 	if _, err := NewActions(nil, d); err == nil {
 		t.Error("no network accepted")
 	}
@@ -92,7 +93,7 @@ func TestNewActions(t *testing.T) {
 
 func TestNewRejectsBadConfig(t *testing.T) {
 	a, _ := testNodes()
-	n, d := newFakeNetwork("x", nil), newFakeData()
+	n, d := newFakeNetwork("x", netip.Addr{}, newWorld(), nil, nil), newFakeData(nil)
 	if _, err := New(Config{Node: a, Key: []byte("short"), Actions: Actions{Network: n, Data: d}, BootID: "x"}); err == nil {
 		t.Error("a short key was accepted")
 	}

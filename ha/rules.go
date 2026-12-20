@@ -1,383 +1,615 @@
 package ha
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
-
-	"github.com/Easy5GCore/EasyOpen5GS/internal/hanode"
 )
 
-// The rules (plan 4.3):
+// The rules (plan 3.3).
 //
-//  1. Boot: STANDBY (fail-closed, nothing to undo).
-//  2. A STANDBY promotes when
-//     a) the peer announced "released" (switchover or a clean self-demotion),
-//     b) (a lost peer is not taken over until the routing arbiter decides),
-//     c) liveness: both alive, neither active for Liveness: the higher
-//     (term, was-last-active, replication position) promotes, tie: node a.
-//     Preconditions: OSPF Full, health OK, clock synchronised, data caught
-//     up to the peer's last reported position.
-//  3. The ACTIVE demotes itself (then FAULT) when its OSPF has not been Full
-//     for OSPFLoss while the peer was Full and healthy all along, or a
-//     critical unit is failing and the peer is healthy. A failed demotion
-//     is never "released".
-//  4. FAULT returns to STANDBY once healthy.
-//  5. Dual active: the lower term (on a tie, node b) demotes at once.
-//  6. No automatic failback. Maintenance mode freezes the roles: only an
-//     operator's switchover (and its completion, 2a) and rule 5 act.
+// A STANDBY promotes when E (eligible), X (exclusive: no routed holder but
+// itself) and one trigger have held together, without a break, for
+// Confirm:
+//   - Gone: the peer released; or it was last seen holding and is lost on
+//     both heartbeat paths, or (last heard ACTIVE) has not been a routed
+//     holder in this node's walk for PeerDetached, counted while this node
+//     is attached.
+//   - Idle: nobody holds, and the peer is heard idle and this node ranks
+//     first for Liveness, or the peer has been unheard (since the start,
+//     or since it was last heard not holding) for the node's StartupGrace
+//     from its own attach.
+//
+// An ACTIVE demotes itself: D1 outranked (the peer is a routed holder with a
+// lower cost; equal: node b) [kill]; D2 dual active (the peer heard ACTIVE
+// with a higher term; equal: node b) [kill]; D3 isolated for IsoDemote while
+// the peer is heard, attached and healthy [kill]; D4 a critical check
+// failing while the peer can take over, unless it demoted for health within
+// FlapHold [release]; D5 operator switchover [release].
+//
+// S1: a STANDBY or FAULT node with a floating address, or (from S1Settle
+// after its addresses are gone) a floating stub in a router-LSA it
+// originated since, kills at once; FAULT if it comes back.
+//
+// Maintenance freezes Gone (but a release, the switchover), Idle, D3 and D4;
+// D1, D2 and S1 always apply. Boot = STANDBY; FAULT -> STANDBY when
+// healthy; no automatic failback.
 
-// Timeouts of the actions the decision loop waits for.
-const (
-	actionTimeout = 2 * time.Minute
-	reseedTimeout = 30 * time.Minute
-	followTimeout = time.Minute
-)
-
-// view is a consistent snapshot for one decision.
-type view struct {
-	now          time.Time
-	role         Role
-	term         uint64
-	lastActive   bool
-	maint        bool
-	released     bool
-	unclean      bool
-	dataClean    bool
-	cost         int
-	sense        sensed
-	fault        string // why this node cannot serve ("" = nothing)
-	reconcileDue bool
-	unseeded     bool // never seeded by the active node: never promotes
-
-	peer        Heartbeat
-	peerHeard   bool
-	peerAlive   bool
-	peerLost    bool
-	peerBad     bool
-	ospfBadFor  time.Duration
-	peerGoodFor time.Duration
-	noActiveFor time.Duration
-}
-
-// holding: the role holds (or is taking or giving up) the service.
-func holding(r Role) bool { return r == RoleActive || r == RolePromoting || r == RoleDemoting }
-
-func since(now, t time.Time) time.Duration {
-	if t.IsZero() {
-		return 0
-	}
-	return now.Sub(t)
-}
-
-func (c *Controller) pathAliveLocked(p path, now time.Time) bool {
-	s := c.peer.seen[p]
-	return !s.IsZero() && now.Sub(s) < c.cfg.Timers.PeerLost
-}
-
-func (c *Controller) peerAliveLocked(now time.Time) bool {
-	return c.pathAliveLocked(pathLink, now) || c.pathAliveLocked(pathMgmt, now)
-}
-
-func (c *Controller) badMACLocked(now time.Time) bool {
-	return !c.peer.badMAC.IsZero() && now.Sub(c.peer.badMAC) < c.cfg.Timers.PeerLost
-}
-
-func (c *Controller) peerBadLocked(now time.Time) bool {
-	return c.badMACLocked(now) || (!c.peer.badAt.IsZero() && now.Sub(c.peer.badAt) < c.cfg.Timers.PeerLost)
-}
-
-// peerLostLocked: no valid heartbeat on either path for PeerLost (counted
-// from the last heartbeat, the start or the last stall), and nothing from
-// the peer's addresses that fails authentication: a peer with a wrong key
-// is alive, never lost.
-func (c *Controller) peerLostLocked(now time.Time) bool {
-	if c.peerAliveLocked(now) || c.peerBadLocked(now) {
-		return false
-	}
-	last := c.peer.baseline
-	for _, s := range c.peer.seen {
-		if s.After(last) {
-			last = s
-		}
-	}
-	return now.Sub(last) >= c.cfg.Timers.PeerLost
-}
-
-// faultLocked is why this node cannot serve, or "".
-func (c *Controller) faultLocked(now time.Time) string {
-	switch {
-	case c.unclean:
-		return "a demotion failed: this node may still hold the service"
-	case c.badMACLocked(now):
-		return "the peer's heartbeats fail authentication (pair keys differ)"
-	case c.peerBadLocked(now):
-		return c.peer.badWhy
-	case c.sense.ok && !c.sense.health.OK:
-		d := c.sense.health.Detail
-		if d == "" {
-			d = "not healthy"
-		}
-		return "health: " + d
-	case c.ospfFault:
-		return "self-demoted: OSPF not Full"
-	case c.promFault != "":
-		return "promotion failed: " + c.promFault
-	}
-	return ""
-}
-
-// step is one turn of the decision loop.
-func (c *Controller) step(ctx context.Context) {
+// step is one turn of the decision loop. It never waits on the host.
+func (c *Controller) step() {
 	now := c.clock.Now()
 	c.mu.Lock()
-	c.observeGapLocked(now)
-	v := c.viewLocked(now)
-	c.mu.Unlock()
-	switch v.role {
-	case RoleActive:
-		c.stepActive(ctx, v)
-	case RoleStandby:
-		c.stepStandby(ctx, v)
-	case RoleFault:
-		c.stepFault(ctx, v)
+	defer c.mu.Unlock()
+	dt := c.observeGapLocked(now)
+	c.lastTick = now
+	c.collectLocked(now)
+	c.updateLocked(now, dt)
+	if c.action == nil {
+		switch c.role {
+		case RoleActive:
+			c.stepActiveLocked(now)
+		case RoleStandby:
+			c.stepStandbyLocked(now)
+		case RoleFault:
+			c.stepFaultLocked(now)
+		}
+	}
+	c.releaseHeldLocked(now)
+	c.alertsLocked(now)
+	if c.action == nil {
+		c.backgroundLocked(now)
 	}
 }
 
-// viewLocked updates the timers and takes the snapshot.
-func (c *Controller) viewLocked(now time.Time) view {
-	alive := c.peerAliveLocked(now)
+// observeGapLocked returns the time since the last tick, or 0 after a gap
+// (a paused VM, a clock jump): whatever happened meanwhile was not
+// observed, so the timers restart instead of counting it.
+func (c *Controller) observeGapLocked(now time.Time) time.Duration {
+	gap := now.Sub(c.lastTick)
+	if gap <= c.cfg.Timers.Gap {
+		return max(gap, 0)
+	}
+	c.log.Warn("controller stalled (paused VM or clock jump): restarting the timers", "gap", gap.Round(time.Millisecond).String())
+	c.gapAt = now
+	c.peer.baseline = now
+	c.notRoutedFor, c.isoFor = 0, 0
+	c.confirmSince, c.idleSince, c.goneSince = time.Time{}, time.Time{}, time.Time{}
+	if !c.attachSince.IsZero() {
+		c.attachSince = now
+	}
+	return 0
+}
+
+// updateLocked advances the timers from the readings.
+func (c *Controller) updateLocked(now time.Time, dt time.Duration) {
+	rKnown := c.routingKnownLocked(now)
+	a := c.rd.asm
+	attached := rKnown && a.Attached
+	c.attachedNow = attached
+	switch {
+	case attached && c.attachSince.IsZero():
+		c.attachSince = now
+	case !attached:
+		c.attachSince = time.Time{}
+	}
+	since := func(t *time.Time, bad bool) {
+		switch {
+		case !bad:
+			*t = time.Time{}
+		case t.IsZero():
+			*t = now
+		}
+	}
+	since(&c.routingUnknownSince, !rKnown)
+	since(&c.healthUnknownSince, !c.healthKnownLocked(now))
+	alive, bad := c.peerAliveLocked(now), c.peerBadLocked(now)
 	lost := c.peerLostLocked(now)
-	hb := c.peer.hb
 	if lost && !c.peer.lost {
 		c.peer.lost = true
-		c.log.Warn("peer lost on both paths", "peer", string(c.cfg.Node.Peer.ID), "last_role", string(hb.Role))
+		c.log.Warn("peer lost on both paths", "peer", string(c.cfg.Node.Peer.ID), "last_role", string(c.peer.hb.Role), "believed_holding", c.peer.holding)
 	}
-	if !lost {
+	if rKnown && a.PeerHolds {
+		c.peer.holding = true
 	}
-	if c.ospfFault && c.sense.ok && c.sense.ospf.Full {
-		c.ospfFault = false
+	hb := c.peer.hb
+	// Gone's detach clause counts only while this node is attached, and
+	// only against a peer last heard ACTIVE: a promoting or releasing peer
+	// is bounded by its own action deadline.
+	if attached && !a.PeerHolds && hb.Role == RoleActive {
+		c.notRoutedFor += dt
+	} else {
+		c.notRoutedFor = 0
 	}
-	if c.promFault != "" && now.Sub(c.promFaultT) >= c.cfg.Timers.Reconcile {
-		c.promFault = ""
+	// D3 counts only while the peer is heard, attached and healthy.
+	if c.role == RoleActive && rKnown && !a.Attached && alive && !bad && hb.Attached && hb.Health.OK {
+		c.isoFor += dt
+	} else {
+		c.isoFor = 0
 	}
-	if alive && hb.Role == RoleActive && c.role != RoleActive {
-		// The peer took over: an earlier release of ours is consumed and
-		// the peer is now the last active node.
-		c.released = false
-		if c.st.LastActive {
-			c.st.LastActive = false
-			c.saveLocked()
+	switch {
+	case c.role == RoleActive && rKnown && !a.Attached:
+		if c.activeDetachedSince.IsZero() {
+			c.activeDetachedSince = now
 		}
+	case c.role != RoleActive || attached:
+		c.activeDetachedSince = time.Time{}
 	}
-	if c.sense.ok && !c.sense.ospf.Full {
-		if c.ospfBadSince.IsZero() {
-			c.ospfBadSince = now
+	since(&c.idleSince, alive && !bad && !holding(c.role) && !holding(hb.Role) && !c.peer.holding)
+	if c.role == RoleActive {
+		if rKnown {
+			since(&c.ownCostBadSince, !c.ownCostOKLocked())
 		}
 	} else {
-		c.ospfBadSince = time.Time{}
+		c.ownCostBadSince = time.Time{}
 	}
-	if alive && hb.OSPF.Full && hb.Health.OK && !c.peerBadLocked(now) {
-		if c.peerGoodSince.IsZero() {
-			c.peerGoodSince = now
+	if !holding(c.role) && c.rd.ok && len(c.rd.r.Local) == 0 {
+		if c.addrsGoneAt.IsZero() {
+			c.addrsGoneAt = now
 		}
-	} else {
-		c.peerGoodSince = time.Time{}
+	} else if holding(c.role) || (c.rd.ok && len(c.rd.r.Local) > 0) {
+		c.addrsGoneAt = time.Time{}
 	}
-	if alive && !holding(c.role) && !holding(hb.Role) {
-		if c.noActiveSince.IsZero() {
-			c.noActiveSince = now
-		}
-	} else {
-		c.noActiveSince = time.Time{}
-	}
-	return view{
-		now:          now,
-		role:         c.role,
-		term:         c.st.Term,
-		lastActive:   c.st.LastActive,
-		maint:        c.st.Maintenance,
-		released:     c.released,
-		unclean:      c.unclean,
-		dataClean:    c.dataClean,
-		cost:         c.cost,
-		sense:        c.sense,
-		fault:        c.faultLocked(now),
-		reconcileDue: c.lastReconcile.IsZero() || now.Sub(c.lastReconcile) >= c.cfg.Timers.Reconcile,
-		unseeded:     c.st.Unseeded,
-		peer:         hb,
-		peerHeard:    c.peer.heard,
-		peerAlive:    alive,
-		peerLost:     lost,
-		peerBad:      c.peerBadLocked(now),
-		ospfBadFor:   since(now, c.ospfBadSince),
-		peerGoodFor:  since(now, c.peerGoodSince),
-		noActiveFor:  since(now, c.noActiveSince),
+	c.servedFromLSDBLocked(alive, rKnown)
+	if c.st.Maintenance && c.st.MaintSince.IsZero() {
+		c.st.MaintSince = wall(now)
 	}
 }
 
-// ready checks the preconditions of a promotion that the controller can see
-// without asking the databases (CaughtUp is asked by promote).
-func (v view) ready() (bool, string) {
+// ownCostOKLocked: this node's own router-LSA carries every floating /32 at
+// exactly FloatingCost(term) (the active node's invariant).
+func (c *Controller) ownCostOKLocked() bool {
+	o := c.rd.asm.Own
+	want := FloatingCost(c.st.Term)
+	return o != nil && o.Cost == want && o.MaxCost == want && len(o.Addrs) == len(c.rd.floating)
+}
+
+// lsdbTermLocked is the term the peer's floating stubs stand for, counted
+// only while the peer is unheard and only when plausible (at most the
+// newest known term + 100): a heard peer's own term wins, and a cost no
+// active renders (the old default 10, a standby's 65535) is no term.
+func (c *Controller) lsdbTermLocked() uint64 {
+	now := c.clock.Now()
+	if c.peerAliveLocked(now) || !c.routingKnownLocked(now) || c.rd.asm.Peer == nil {
+		return 0
+	}
+	t, ok := TermOfCost(c.rd.asm.Peer.Cost)
+	if !ok || t > max(c.st.Term, c.st.PeerTerm, c.st.ServedTerm)+100 {
+		return 0
+	}
+	return t
+}
+
+// servedFromLSDBLocked: a term carried by the unheard peer's floating stubs
+// served (a stub means that term reached its addresses).
+func (c *Controller) servedFromLSDBLocked(alive, rKnown bool) {
+	p := c.rd.asm.Peer
+	if !rKnown || p == nil {
+		c.logOnceLocked("implausible", slog.LevelInfo, "")
+		return
+	}
+	if alive {
+		hb := c.peer.hb
+		if hb.Role == RoleActive && c.rd.asm.PeerHolds && p.Cost != FloatingCost(hb.Term) {
+			c.raiseLocked("peer-cost", "warning", fmt.Sprintf("the active peer announces floating cost %d, its term %d means %d", p.Cost, hb.Term, FloatingCost(hb.Term)), time.Minute)
+		}
+		return
+	}
+	t, ok := TermOfCost(p.Cost)
+	if !ok {
+		return
+	}
+	newest := max(c.st.Term, c.st.PeerTerm, c.st.ServedTerm)
+	if t > newest+100 {
+		msg := fmt.Sprintf("implausible floating cost %d from the peer (term %d, the newest known is %d): ignored", p.Cost, t, newest)
+		c.raiseLocked("implausible-cost", "warning", msg, 10*time.Minute)
+		c.logOnceLocked("implausible", slog.LevelWarn, msg)
+		return
+	}
+	if t > c.st.ServedTerm || t > c.st.PeerTerm {
+		c.log.Info("the unheard peer's floating stubs carry a newer term", "term", t, "cost", p.Cost)
+		c.st.ServedTerm = max(c.st.ServedTerm, t)
+		c.st.PeerTerm = max(c.st.PeerTerm, t)
+		c.saveLocked()
+	}
+}
+
+func (c *Controller) identityOKLocked() bool {
+	return c.ident != "" && c.peer.hb.Identity == c.ident
+}
+
+// ---------------------------------------------------------------- standby
+
+// eligibleLocked is E without the maintenance clause (the trigger handles
+// it: only a release, the switchover, promotes in maintenance).
+func (c *Controller) eligibleLocked(now time.Time) (bool, string) {
+	h := c.hd.h
+	inv := slices.Clone(h.Invariants)
+	if c.hd.ok && h.Guard != "on" {
+		inv = append(inv, "the egress guard is not on")
+	}
 	switch {
-	case v.unseeded:
-		// A node that joined holds no data until the active node seeded
-		// it: it must never take the service over.
-		return false, "this node's databases have not been seeded by the active node yet"
-	case !v.sense.ok:
-		return false, "waiting for the first OSPF and health readings"
-	case !v.sense.ospf.Full:
-		return false, "OSPF is not Full with the DR or BDR"
-	case !v.sense.health.OK:
-		return false, "not healthy: " + v.sense.health.Detail
-	case !v.sense.chrony:
-		return false, "the clock is not synchronised (chrony)"
+	case c.role != RoleStandby:
+		return false, "this node is " + string(c.role)
+	case !c.routingKnownLocked(now):
+		return false, "the routing reading is unknown"
+	case !c.rd.asm.Attached:
+		return false, "not attached: the walk of the OSPF database does not reach the upstream router " + c.cfg.Upstream.String()
+	case !c.healthKnownLocked(now):
+		return false, "the health reading is unknown"
+	case !h.OK:
+		return false, "not healthy: " + h.Detail
+	case len(inv) > 0:
+		return false, "HA invariant: " + strings.Join(inv, "; ")
+	case c.peer.heard && c.peer.hb.Identity != "" && !c.identityOKLocked():
+		return false, "the pair identity (floating set, upstream router, router IDs) differs from the peer's"
+	case c.st.Unseeded:
+		return false, "the active node has not seeded this node's databases yet"
+	case c.st.NeedReseed != 0:
+		return false, "a re-seed is pending"
+	case c.st.DataTerm < c.st.ServedTerm:
+		return false, fmt.Sprintf("data term %d is below the newest served term %d: a re-seed or a caught-up replication from the active is needed", c.st.DataTerm, c.st.ServedTerm)
 	}
 	return true, ""
 }
 
-// peerReady: the peer could take over (standby, Full, healthy, synced).
-func (v view) peerReady() bool {
-	p := v.peer
-	return v.peerAlive && !v.peerBad && p.Role == RoleStandby && p.OSPF.Full && p.Health.OK && p.Chrony && !p.Unclean
+// ranksFirstLocked: Idle's ranking (data term, data position, node a). The
+// peer ranks first only if it reports itself eligible.
+func (c *Controller) ranksFirstLocked() bool {
+	hb := c.peer.hb
+	if !hb.Eligible {
+		return true
+	}
+	if c.st.DataTerm != hb.DataTerm {
+		return c.st.DataTerm > hb.DataTerm
+	}
+	if p := comparePosition(c.data.pos, hb.Position); p != 0 {
+		return p > 0
+	}
+	return !c.isB
 }
 
-// --------------------------------------------------------------- per role
-
-func (c *Controller) stepActive(ctx context.Context, v view) {
-	// Rule 5: dual active.
-	if v.peerAlive && v.peer.Role == RoleActive {
-		if v.term < v.peer.Term || (v.term == v.peer.Term && c.cfg.Node.ID == hanode.B) {
-			c.demote(ctx, RoleStandby, fmt.Sprintf("dual active: the peer holds term %d, this node %d", v.peer.Term, v.term), false)
-			return
-		}
-		c.mu.Lock()
-		if !c.dualActive {
-			c.dualActive = true
-			c.log.Error("dual active: the peer is active too; it holds the lower term and demotes", "peer_term", v.peer.Term, "term", v.term)
-		}
-		c.mu.Unlock()
-	} else if c.dualActive {
-		c.mu.Lock()
-		c.dualActive = false
-		c.mu.Unlock()
+func (c *Controller) grace() time.Duration {
+	if c.isB {
+		return c.cfg.Timers.StartupGraceB
 	}
-	// Rule 3: self-demotion (not in maintenance).
-	if !v.maint {
-		if v.ospfBadFor >= c.cfg.Timers.OSPFLoss && v.peerGoodFor >= c.cfg.Timers.OSPFLoss && v.peerReady() {
-			c.demote(ctx, RoleFault, fmt.Sprintf("OSPF not Full for %s while the peer was Full and healthy", c.cfg.Timers.OSPFLoss), true)
-			return
-		}
-		if v.sense.ok && len(v.sense.health.Failing) > 0 && v.peerReady() {
-			c.demote(ctx, RoleFault, "critical units not active: "+strings.Join(v.sense.health.Failing, ", "), false)
-			return
-		}
-	}
-	c.setDetail("")
-	if v.reconcileDue {
-		c.reconcileActive(ctx, v)
-	}
+	return c.cfg.Timers.StartupGraceA
 }
 
-func (c *Controller) stepStandby(ctx context.Context, v view) {
-	// Rule 4's other half: a standby that cannot serve is FAULT.
-	if v.fault != "" {
-		c.setRole(RoleFault, v.fault)
-		c.markReconcileDue()
+// triggerLocked is the promotion trigger that holds now ("" for none) and
+// whether it is a release (the one trigger maintenance lets through).
+func (c *Controller) triggerLocked(now time.Time) (string, bool) {
+	alive, bad := c.peerAliveLocked(now), c.peerBadLocked(now)
+	lost := c.peerLostLocked(now)
+	hb := c.peer.hb
+	if alive && !bad && hb.Released && !holding(hb.Role) {
+		return "gone: the peer released the service", true
+	}
+	if c.peer.holding {
+		switch {
+		case lost:
+			return "gone: the peer is lost on both heartbeat paths", false
+		case c.notRoutedFor >= c.cfg.Timers.PeerDetached:
+			return fmt.Sprintf("gone: the peer has not been a routed holder for %s", c.cfg.Timers.PeerDetached), false
+		}
+		return "", false
+	}
+	if alive && holding(hb.Role) {
+		return "", false
+	}
+	attachedFor := time.Duration(0)
+	if !c.attachSince.IsZero() {
+		attachedFor = now.Sub(c.attachSince)
+	}
+	switch {
+	case alive && !bad && !c.idleSince.IsZero() && now.Sub(c.idleSince) >= c.cfg.Timers.Liveness && c.ranksFirstLocked():
+		return "idle: no active node, and this node ranks first", false
+	case !c.peer.heard && attachedFor >= c.grace():
+		return fmt.Sprintf("idle: the peer has been unheard since the start, %s after attaching", c.grace()), false
+	case c.peer.heard && lost && attachedFor >= c.grace() && now.Sub(c.peerLastLocked()) >= c.grace():
+		return fmt.Sprintf("idle: the peer, last heard holding nothing, has been unheard for %s", c.grace()), false
+	}
+	return "", false
+}
+
+func (c *Controller) stepStandbyLocked(now time.Time) {
+	if why := c.faultReasonLocked(now); why != "" {
+		c.setRoleLocked(RoleFault, why)
+		c.lastReconcile = time.Time{}
 		return
 	}
-	ok, why := v.ready()
-	// Rule 2a: the peer released (allowed in maintenance: a switchover).
-	if v.peerAlive && v.peer.Released && !holding(v.peer.Role) && !v.peer.Unclean && v.peer.Term >= v.term {
-		if ok {
-			c.promote(ctx, false, true, "the peer released the service")
-			return
-		}
-		c.setDetail("the peer released the service; not promoting: " + why)
-	} else if v.peerLost || (v.peerAlive && v.peer.Unclean) {
-		// Rule 2b.
-		switch {
-		case v.maint:
-			c.setDetail("the peer is lost; maintenance mode: no failover")
-		case !ok:
-			c.setDetail("the peer is lost; not promoting: " + why)
-		default:
-			c.failover(ctx, v)
-			return
-		}
-	} else if v.peerAlive && v.noActiveFor >= c.cfg.Timers.Liveness && !v.maint {
-		// Rule 2c.
-		win, reason := c.winsLiveness(v)
-		switch {
-		case win && ok:
-			c.promote(ctx, false, true, reason)
-			return
-		case win:
-			c.setDetail("no active node; not promoting: " + why)
-		default:
-			c.setDetail(reason)
+	if c.s1Locked(now) {
+		return
+	}
+	c.eligible, c.notEligible = c.eligibleLocked(now)
+	c.xNow = c.routingKnownLocked(now) && c.rd.asm.Exclusive()
+	trig, release := c.triggerLocked(now)
+	if trig != "" && !release && c.st.Maintenance {
+		trig = ""
+		c.setDetailLocked("maintenance mode: no failover")
+	}
+	c.trigger = trig
+	gone := strings.HasPrefix(trig, "gone")
+	if gone {
+		if c.goneSince.IsZero() {
+			c.goneSince = now
 		}
 	} else {
-		c.setDetail("")
+		c.goneSince = time.Time{}
 	}
-	if v.reconcileDue {
-		c.reconcileStandby(ctx, v, RoleStandby)
+	// Data: caught up with the peer's last position, or DataGrace passed
+	// since the peer stopped holding (then alerted).
+	dataOK, behind := true, false
+	if trig != "" && c.peer.heard && !c.data.caughtUp {
+		if gone && now.Sub(c.goneSince) >= c.cfg.Timers.DataGrace {
+			behind = true
+		} else {
+			dataOK = false
+		}
 	}
-}
-
-func (c *Controller) stepFault(ctx context.Context, v view) {
-	if v.reconcileDue && (v.unclean || !v.dataClean) {
-		// Retry the demotion until this node holds nothing.
-		c.retryDemote(ctx, v)
+	cond := c.eligible && c.xNow && trig != "" && dataOK
+	if !cond {
+		c.confirmSince = time.Time{}
+		switch {
+		case trig == "":
+			c.setDetailLocked("")
+		case !c.eligible:
+			c.setDetailLocked(trig + "; not promoting: " + c.notEligible)
+		case !c.xNow:
+			c.setDetailLocked(trig + "; not promoting: " + c.notExclusiveLocked(now))
+		default:
+			c.setDetailLocked(trig + "; waiting for replication to catch up (data grace " + c.cfg.Timers.DataGrace.String() + ")")
+		}
 		return
 	}
-	if v.fault == "" {
-		c.setRole(RoleStandby, "healthy again")
-		c.markReconcileDue()
+	if c.confirmSince.IsZero() {
+		c.confirmSince = now
+	}
+	if now.Sub(c.confirmSince) < c.cfg.Timers.Confirm {
+		c.setDetailLocked(trig + "; confirming")
 		return
 	}
-	if v.reconcileDue {
-		c.reconcileStandby(ctx, v, RoleFault)
+	if behind {
+		c.raiseLocked("data-behind", "critical", "promoted with replication behind the peer's last position (data grace passed); the peer's newer data is archived when it returns", time.Hour)
+	}
+	c.startPromotionLocked(trig, c.forcedLocked(now), false)
+}
+
+// forcedLocked: the databases are taken over without the peer (it is not
+// attached, or lost).
+func (c *Controller) forcedLocked(now time.Time) bool {
+	return !(c.peerAliveLocked(now) && c.peer.hb.Attached)
+}
+
+func (c *Controller) notExclusiveLocked(now time.Time) string {
+	if !c.routingKnownLocked(now) {
+		return "the routing reading is unknown"
+	}
+	a := c.rd.asm
+	switch {
+	case !a.Attached:
+		return "not attached"
+	case a.PeerHolds:
+		return fmt.Sprintf("the peer is still a routed holder (cost %d)", a.Peer.Cost)
+	case len(a.Foreign) > 0:
+		return fmt.Sprintf("a router outside the pair (%s) announces a floating address", a.Foreign[0].Router)
+	}
+	return "not exclusive"
+}
+
+// s1Locked is S1 (STANDBY and FAULT only, no action running): floating
+// addresses on this node, or floating stubs in a router-LSA this node
+// originated after its addresses were gone (a stale copy of its own LSA,
+// from before a release or a reboot, is not this node's doing: FRR
+// re-originates it within seconds).
+func (c *Controller) s1Locked(now time.Time) bool {
+	if !c.routingKnownLocked(now) {
+		return false
+	}
+	var why string
+	switch {
+	case len(c.rd.r.Local) > 0:
+		why = fmt.Sprintf("floating address(es) %v on a node that is not active", c.rd.r.Local)
+	case c.rd.asm.Own != nil && !c.addrsGoneAt.IsZero() && now.Sub(c.addrsGoneAt) >= c.cfg.Timers.S1Settle &&
+		c.rd.at.Add(-time.Duration(c.rd.asm.Own.Age)*time.Second).After(c.addrsGoneAt.Add(time.Second)):
+		why = fmt.Sprintf("this node's own router-LSA announces floating /32s %v though it is not active", c.rd.asm.Own.Addrs)
+	default:
+		return false
+	}
+	if now.Sub(c.s1Last) < time.Minute {
+		c.s1Count++
+	} else {
+		c.s1Count = 1
+	}
+	c.s1Last = now
+	c.raiseLocked("floating-outside-active", "critical", "S1: "+why, 10*time.Minute)
+	c.log.Error("S1: "+why+": killing", "count", c.s1Count)
+	final := c.role
+	if c.s1Count >= 2 {
+		final = RoleFault
+		c.sticky = "S1: floating addresses keep coming back on a node that is not active"
+		c.stickyTill = now.Add(c.cfg.Timers.FlapHold)
+	}
+	c.startKillLocked("S1: "+why, final, time.Time{})
+	return true
+}
+
+// faultReasonLocked is why this node cannot serve ("" when it can).
+func (c *Controller) faultReasonLocked(now time.Time) string {
+	if c.sticky != "" && !c.stickyTill.IsZero() && now.After(c.stickyTill) {
+		c.sticky, c.stickyTill = "", time.Time{}
+	}
+	switch {
+	case c.held:
+		return "reboot-loop guard: three unclean boots within 30 minutes; the softdog is not armed"
+	case c.sticky != "":
+		return c.sticky
+	case c.unclean != "":
+		return c.unclean
+	case c.badMACLocked(now):
+		return "the peer's heartbeats fail authentication (pair keys differ)"
+	case c.protoBadLocked(now):
+		return c.peer.protoWhy
+	case !c.peer.badAt.IsZero() && now.Sub(c.peer.badAt) < c.cfg.Timers.PeerLost:
+		return c.peer.badWhy
+	case c.healthKnownLocked(now) && !c.hd.h.OK:
+		d := c.hd.h.Detail
+		if d == "" {
+			d = "not healthy"
+		}
+		return "health: " + d
+	}
+	return ""
+}
+
+func (c *Controller) stepFaultLocked(now time.Time) {
+	c.eligible, c.notEligible = false, "this node is fault"
+	c.trigger, c.confirmSince = "", time.Time{}
+	if c.s1Locked(now) {
+		return
+	}
+	why := c.faultReasonLocked(now)
+	if why == "" && c.dataClean && !c.pendingRelease {
+		c.setRoleLocked(RoleStandby, "healthy again")
+		c.lastReconcile = time.Time{}
+		return
+	}
+	c.setDetailLocked(why)
+}
+
+// ----------------------------------------------------------------- active
+
+func (c *Controller) stepActiveLocked(now time.Time) {
+	c.eligible, c.notEligible, c.trigger = false, "", ""
+	alive, bad := c.peerAliveLocked(now), c.peerBadLocked(now)
+	hb := c.peer.hb
+	a := c.rd.asm
+	rKnown := c.routingKnownLocked(now)
+	own := FloatingCost(c.st.Term)
+	if alive && !bad && hb.Role == RoleActive && (hb.Term > c.st.Term || (hb.Term == c.st.Term && c.isB)) {
+		c.startKillLocked(fmt.Sprintf("D2 dual active: the peer is active in term %d, this node in %d", hb.Term, c.st.Term), RoleFault, time.Time{})
+		return
+	}
+	if rKnown && a.Outranked(own, c.isB) {
+		c.startKillLocked(fmt.Sprintf("D1 outranked: the peer is a routed holder at cost %d, this node's is %d", a.Peer.Cost, own), RoleFault, time.Time{})
+		return
+	}
+	if c.st.Maintenance {
+		c.setDetailLocked("maintenance mode: no self-demotion for isolation or health")
+		return
+	}
+	if c.isoFor >= c.cfg.Timers.IsoDemote {
+		c.startKillLocked(fmt.Sprintf("D3 isolated: not attached for %s while the peer is attached and healthy", c.cfg.Timers.IsoDemote), RoleFault, time.Time{})
+		return
+	}
+	if crit := c.criticalLocked(now); len(crit) > 0 {
+		why := "D4 unhealthy: " + strings.Join(crit, "; ")
+		switch {
+		case !c.peerCanTakeLocked(now):
+			c.setDetailLocked(why + "; the peer cannot take over")
+		case hb.HealthDemoted:
+			c.setDetailLocked(why + "; the peer itself demoted for health within " + c.cfg.Timers.FlapHold.String())
+		default:
+			c.st.HealthDemotion = wall(now)
+			c.saveLocked()
+			c.startReleaseLocked(why, RoleFault)
+		}
+		return
+	}
+	c.setDetailLocked("")
+}
+
+// criticalLocked are the active node's failing critical checks, each past
+// its window.
+func (c *Controller) criticalLocked(now time.Time) []string {
+	t := c.cfg.Timers
+	var out []string
+	if c.healthKnownLocked(now) {
+		out = append(out, c.hd.h.Failing...)
+	}
+	if !c.healthUnknownSince.IsZero() && now.Sub(c.healthUnknownSince) >= t.UnitFail {
+		out = append(out, "health readings unknown for "+now.Sub(c.healthUnknownSince).Round(time.Second).String())
+	}
+	if !c.routingUnknownSince.IsZero() && now.Sub(c.routingUnknownSince) >= t.UnitFail {
+		out = append(out, "OSPF readings unknown for "+now.Sub(c.routingUnknownSince).Round(time.Second).String())
+	}
+	if !c.probeBadSince.IsZero() && now.Sub(c.probeBadSince) >= t.UnitFail && c.hd.probeErr != nil {
+		out = append(out, "database write probe failing: "+c.hd.probeErr.Error())
+	}
+	if !c.ownCostBadSince.IsZero() && now.Sub(c.ownCostBadSince) >= t.OwnCostCritical {
+		out = append(out, fmt.Sprintf("this node's router-LSA does not carry every floating /32 at cost %d", FloatingCost(c.st.Term)))
+	}
+	return out
+}
+
+// peerCanTakeLocked: the peer is a heard, eligible standby with its
+// replication caught up and the same identity (D4, D5).
+func (c *Controller) peerCanTakeLocked(now time.Time) bool {
+	hb := c.peer.hb
+	return c.peerAliveLocked(now) && !c.peerBadLocked(now) && hb.Role == RoleStandby && hb.Eligible && hb.CaughtUp && c.identityOKLocked()
+}
+
+// isolatedLocked: an active node not attached for longer than IsoDemote
+// (its API refuses writes).
+func (c *Controller) isolatedLocked(now time.Time) bool {
+	return c.role == RoleActive && !c.activeDetachedSince.IsZero() && now.Sub(c.activeDetachedSince) > c.cfg.Timers.IsoDemote
+}
+
+// ------------------------------------------------------------- background
+
+// backgroundLocked starts the reconcile and the replication jobs.
+func (c *Controller) backgroundLocked(now time.Time) {
+	if !c.lastReconcile.IsZero() && now.Sub(c.lastReconcile) < c.cfg.Timers.Reconcile {
+		return
+	}
+	if c.bgRunningLocked("reconcile") || c.role == RolePromoting || c.role == RoleDemoting {
+		return
+	}
+	// After a stall an active node re-asserts nothing before a routing
+	// reading started since: the peer may have taken over meanwhile (D1
+	// decides on that reading).
+	if c.role == RoleActive && !c.gapAt.IsZero() && !c.rd.from.After(c.gapAt) {
+		return
+	}
+	c.startReconcileLocked(now)
+	alive, bad := c.peerAliveLocked(now), c.peerBadLocked(now)
+	hb := c.peer.hb
+	switch c.role {
+	case RoleActive:
+		if gen := hb.NeedReseed; gen != 0 && gen != c.st.PeerReseeded && alive && !bad && !holding(hb.Role) && !c.bgRunningLocked("reseed") {
+			c.startReseedLocked(gen)
+		}
+	case RoleStandby, RoleFault:
+		follows := c.role == RoleStandby || (c.unclean == "" && c.dataClean)
+		if follows && alive && !bad && hb.Role == RoleActive && c.st.NeedReseed == 0 && !c.bgRunningLocked("follow") && !c.bgRunningLocked("archive") {
+			c.startFollowLocked()
+		}
 	}
 }
 
-// winsLiveness decides rule 2c from this node's side.
-func (c *Controller) winsLiveness(v view) (bool, string) {
-	p := v.peer
-	peerEligible := p.Role == RoleStandby && p.OSPF.Full && p.Health.OK && p.Chrony && !p.Unclean
-	if !peerEligible {
-		return true, "liveness: no active node and the peer cannot serve"
+// ------------------------------------------------------------ transitions
+
+func (c *Controller) setRoleLocked(r Role, reason string) {
+	if c.role == r {
+		return
 	}
-	if v.noActiveFor >= 2*c.cfg.Timers.Liveness {
-		return true, "liveness: no active node and the peer did not promote"
-	}
-	if outranks(v.term, v.lastActive, v.sense.pos, c.cfg.Node.ID, p.Term, p.LastActive, p.Position) {
-		return true, "liveness: no active node; this node ranks first (term, last active, data position)"
-	}
-	return false, "no active node: the peer ranks first and promotes"
+	c.transition = Transition{From: c.role, To: r, At: wall(c.clock.Now()), Reason: reason}
+	c.log.Info("role", "from", string(c.role), "to", string(r), "reason", reason)
+	c.role = r
+	c.kickSend()
 }
 
-// outranks compares (term, was-last-active, replication position); a tie
-// goes to node a.
-func outranks(term uint64, last bool, pos Position, id hanode.ID, pTerm uint64, pLast bool, pPos Position) bool {
-	if term != pTerm {
-		return term > pTerm
+func (c *Controller) setDetailLocked(d string) {
+	if d != c.detail && d != "" {
+		c.log.Info(d)
 	}
-	if last != pLast {
-		return last
-	}
-	if c := comparePosition(pos, pPos); c != 0 {
-		return c > 0
-	}
-	return id == hanode.A
+	c.detail = d
 }
 
 // comparePosition orders two replication positions: MariaDB first (per
 // GTID domain; ahead when no domain is behind and one is ahead), then the
-// MongoDB optime. 0 = equal or not comparable.
+// MongoDB optime (term, time, increment). 0 = equal or not comparable.
 func comparePosition(a, b Position) int {
 	ga, gb := parseGTIDs(a.MariaDB), parseGTIDs(b.MariaDB)
 	ahead, behind := false, false
@@ -400,9 +632,21 @@ func comparePosition(a, b Position) int {
 		return -1
 	}
 	switch {
-	case a.Mongo.After(b.Mongo):
+	case a.MongoTerm != b.MongoTerm:
+		return cmpInt(a.MongoTerm, b.MongoTerm)
+	case !a.Mongo.Equal(b.Mongo):
+		return a.Mongo.Compare(b.Mongo)
+	case a.MongoInc != b.MongoInc:
+		return cmpInt(int64(a.MongoInc), int64(b.MongoInc))
+	}
+	return 0
+}
+
+func cmpInt(a, b int64) int {
+	switch {
+	case a > b:
 		return 1
-	case a.Mongo.Before(b.Mongo):
+	case a < b:
 		return -1
 	}
 	return 0
@@ -423,417 +667,4 @@ func parseGTIDs(s string) map[string]uint64 {
 		}
 	}
 	return out
-}
-
-// -------------------------------------------------------------- reconcile
-
-func (c *Controller) markReconciled(now time.Time) {
-	c.mu.Lock()
-	c.lastReconcile = now
-	c.mu.Unlock()
-}
-
-func (c *Controller) markReconcileDue() {
-	c.mu.Lock()
-	c.lastReconcile = time.Time{}
-	c.mu.Unlock()
-}
-
-// reconcileActive re-applies the active role; restores the normal cost once
-// the peer's router-LSA shows no floating stubs; keeps the databases writable
-// (a restarted MariaDB comes back read-only); re-seeds a returning peer.
-func (c *Controller) reconcileActive(ctx context.Context, v view) {
-	c.markReconciled(v.now)
-	cost := v.cost
-	if cost != CostNormal && v.sense.ok && v.sense.ospf.PeerStubsGone {
-		cost = CostNormal
-	}
-	actx, cancel := context.WithTimeout(ctx, actionTimeout)
-	err := c.act.Network.ApplyRole(actx, RoleActive, cost)
-	cancel()
-	if err != nil {
-		c.logOnce("apply", slog.LevelError, "re-applying the active role", "cost", cost, "err", err)
-	} else {
-		c.logOnce("apply", slog.LevelInfo, "")
-		if cost != v.cost {
-			c.mu.Lock()
-			c.cost, c.st.Cost = cost, cost
-			c.saveLocked()
-			c.mu.Unlock()
-			c.log.Info("the peer's floating stubs are gone: floating OSPF cost back to normal", "cost", cost)
-		}
-	}
-	c.enforceData(ctx, RoleActive)
-	// A standby that was primary before (a former active, the loser of a
-	// dual active) gets its databases rebuilt from this node, once per term
-	// at which it was primary.
-	gen := v.peer.NeedReseed
-	c.mu.Lock()
-	done := c.st.PeerReseeded
-	c.mu.Unlock()
-	// A peer that never was primary but joined or cannot follow asks the
-	// same way (a seed request id). A FAULT peer that holds nothing is
-	// seeded too: a node that joined is FAULT until its files are
-	// rendered, which needs the data first.
-	if gen != 0 && gen != done && v.peerAlive && !v.peerBad && !holding(v.peer.Role) && !v.peer.Unclean {
-		c.async("reseed", reseedTimeout, func(ctx context.Context) {
-			c.log.Info("re-seeding the peer's databases", "peer_term", gen)
-			if err := c.act.Data.Reseed(ctx); err != nil {
-				c.log.Error("re-seeding the peer's databases", "err", err)
-				return
-			}
-			c.mu.Lock()
-			c.st.PeerReseeded = gen
-			c.saveLocked()
-			c.mu.Unlock()
-			c.kickSend()
-			c.log.Info("the peer's databases are re-seeded", "peer_term", gen)
-		})
-	}
-}
-
-// reconcileStandby re-applies the standby (or fault) role, makes sure the
-// databases are read-only (demoted once, then kept read-only on every
-// reconcile), and follows the active peer.
-func (c *Controller) reconcileStandby(ctx context.Context, v view, role Role) {
-	c.markReconciled(v.now)
-	actx, cancel := context.WithTimeout(ctx, actionTimeout)
-	defer cancel()
-	if err := c.act.Network.ApplyRole(actx, role, CostNormal); err != nil {
-		c.logOnce("apply", slog.LevelError, "re-applying the role", "role", string(role), "err", err)
-	} else {
-		c.logOnce("apply", slog.LevelInfo, "")
-	}
-	if !v.dataClean {
-		if err := c.act.Data.Demote(actx); err != nil {
-			c.logOnce("demote", slog.LevelError, "making the databases read-only", "err", err)
-		} else {
-			c.logOnce("demote", slog.LevelInfo, "")
-			c.mu.Lock()
-			c.dataClean = true
-			c.mu.Unlock()
-		}
-	}
-	if !v.unclean {
-		c.enforceData(actx, role)
-	}
-	// Follow the active peer: a standby, and a FAULT node that holds
-	// nothing (a node that joined is FAULT until its data and files are
-	// there).
-	follows := role == RoleStandby || (role == RoleFault && !v.unclean && v.dataClean)
-	if follows && v.peerAlive && !v.peerBad && v.peer.Role == RoleActive {
-		c.async("follow", followTimeout, func(ctx context.Context) {
-			err := c.act.Data.Follow(ctx)
-			switch {
-			case err == nil:
-				c.logOnce("follow", slog.LevelInfo, "")
-			case errors.Is(err, ErrNeedsReseed):
-				c.logOnce("follow", slog.LevelWarn, "replication from the active peer needs a re-seed", "err", err)
-				c.requestReseed(err)
-			default:
-				c.logOnce("follow", slog.LevelError, "replication from the active peer", "err", err)
-			}
-		})
-	}
-}
-
-// enforceTimeout bounds one Data.Enforce call: it runs in the decision loop
-// on every reconcile, so a hung database must not hold the loop for long.
-const enforceTimeout = 10 * time.Second
-
-// enforceData keeps the databases in role's mode (Data.Enforce): a change is
-// logged each time it happens (it only changes what was wrong); a failure is
-// logged once until it changes or clears.
-func (c *Controller) enforceData(ctx context.Context, role Role) {
-	ectx, cancel := context.WithTimeout(ctx, enforceTimeout)
-	defer cancel()
-	changed, err := c.act.Data.Enforce(ectx, role)
-	for _, what := range changed {
-		c.log.Warn("database role re-asserted", "role", string(role), "change", what)
-	}
-	if err != nil {
-		c.logOnce("enforce", slog.LevelError, "keeping the databases in the role's mode", "role", string(role), "err", err)
-	} else {
-		c.logOnce("enforce", slog.LevelInfo, "")
-	}
-}
-
-// seedRequestEvery is how often a standby asks again for a re-seed when its
-// copy still cannot follow after one.
-const seedRequestEvery = 10 * time.Minute
-
-// requestReseed asks the active node to rebuild this node's databases (a
-// seed request id in NeedReseed), unless a request is open or one was made
-// recently.
-func (c *Controller) requestReseed(cause error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	now := c.clock.Now()
-	if c.st.NeedReseed != 0 || c.role == RoleActive {
-		return
-	}
-	if !c.seedReqAt.IsZero() && now.Sub(c.seedReqAt) < seedRequestEvery {
-		return
-	}
-	c.seedReqAt = now
-	c.st.NeedReseed = NewSeedRequest()
-	c.saveLocked()
-	c.log.Warn("asking the active peer to re-seed this node's databases", "request", c.st.NeedReseed, "cause", cause)
-	c.kickSend()
-}
-
-// retryDemote retries a failed demotion (FAULT, unclean): when every step
-// succeeds the node holds nothing and announces it (released).
-func (c *Controller) retryDemote(ctx context.Context, v view) {
-	c.markReconciled(v.now)
-	actx, cancel := context.WithTimeout(ctx, actionTimeout)
-	defer cancel()
-	err := errors.Join(c.act.Network.ApplyRole(actx, RoleFault, CostNormal), c.act.Data.Demote(actx))
-	if err != nil {
-		c.logOnce("demote", slog.LevelError, "demotion still failing", "err", err)
-		return
-	}
-	c.logOnce("demote", slog.LevelInfo, "")
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.unclean {
-		c.log.Info("demotion completed: this node holds nothing")
-		c.released = true
-	}
-	c.unclean = false
-	c.dataClean = true
-	c.lastReconcile = time.Time{}
-	c.kickSend()
-}
-
-// ------------------------------------------------------------ transitions
-
-// failover is rule 2b: the peer is lost (or failed to demote). Without
-// fencing nothing here proves the peer stopped serving: no takeover until
-// the routing arbiter (the OSPF view) decides.
-func (c *Controller) failover(_ context.Context, v view) {
-	reason := "the peer is lost on both paths"
-	if !v.peerLost {
-		reason = "the peer failed to demote"
-	}
-	c.setDetail(reason + "; no takeover without proof that it stopped serving")
-}
-
-// caughtUp asks the databases whether this node applied everything up to
-// the peer's last reported position.
-func (c *Controller) caughtUp(ctx context.Context, peer Position) (bool, string) {
-	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	ok, err := c.act.Data.CaughtUp(cctx, peer)
-	switch {
-	case err != nil:
-		return false, "replication state: " + err.Error()
-	case !ok:
-		return false, "replication has not applied everything up to the peer's last position"
-	}
-	return true, ""
-}
-
-// promote makes this node active: databases primary, then network and
-// services with the promotion cost. A failure undoes what was done (FAULT).
-func (c *Controller) promote(ctx context.Context, forced, checkData bool, reason string) {
-	c.mu.Lock()
-	peerPos := c.peer.hb.Position
-	c.mu.Unlock()
-	if checkData {
-		if ok, why := c.caughtUp(ctx, peerPos); !ok {
-			c.setDetail(reason + "; not promoting: " + why)
-			return
-		}
-	}
-	c.mu.Lock()
-	term := max(c.st.Term, c.peer.hb.Term) + 1
-	c.st.Term = term
-	// Primary from here on (even if this fails half-way): as a standby
-	// again it needs a re-seed.
-	c.st.NeedReseed = term
-	c.released = false
-	c.saveLocked()
-	c.setRoleLocked(RolePromoting, reason)
-	c.mu.Unlock()
-	actx, cancel := context.WithTimeout(ctx, actionTimeout)
-	defer cancel()
-	if err := c.act.Data.Promote(actx, forced); err != nil {
-		c.abortPromotion(ctx, fmt.Errorf("databases: %w", err))
-		return
-	}
-	// Before the services start: the NFs' GTP-C restart counters move away
-	// from the values the peers last saw from the old active.
-	if s := c.bumpRestartCounters(); s != "" {
-		reason += "; " + s
-	}
-	if err := c.act.Network.ApplyRole(actx, RoleActive, CostPromoted); err != nil {
-		c.abortPromotion(ctx, fmt.Errorf("network and services: %w", err))
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.cost = CostPromoted
-	c.st.Cost = CostPromoted
-	c.st.LastActive = true
-	c.unclean, c.dataClean, c.ospfFault = false, false, false
-	c.promFault, c.detail = "", ""
-	c.lastReconcile = c.clock.Now()
-	c.saveLocked()
-	c.setRoleLocked(RoleActive, reason)
-	c.log.Warn("promoted: this node is active", "term", term, "forced", forced, "reason", reason)
-}
-
-func (c *Controller) abortPromotion(ctx context.Context, cause error) {
-	c.log.Error("promotion failed: undoing it", "err", cause)
-	actx, cancel := context.WithTimeout(ctx, actionTimeout)
-	defer cancel()
-	undo := errors.Join(c.act.Network.ApplyRole(actx, RoleFault, CostNormal), c.act.Data.Demote(actx))
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if undo != nil {
-		c.unclean = true
-		c.setRoleLocked(RoleFault, fmt.Sprintf("promotion failed (%v); undoing it failed: %v", cause, undo))
-		return
-	}
-	c.dataClean = true
-	c.promFault, c.promFaultT = cause.Error(), c.clock.Now()
-	c.setRoleLocked(RoleFault, "promotion failed: "+cause.Error())
-}
-
-// demote gives up the service: network and services first, then the
-// databases. Only when every step succeeded does this node announce that
-// it released the service; otherwise it is FAULT and unclean, and the peer
-// does not take it over.
-func (c *Controller) demote(ctx context.Context, target Role, reason string, ospfCause bool) {
-	c.stopAsync()
-	c.mu.Lock()
-	c.released = false
-	c.setRoleLocked(RoleDemoting, reason)
-	c.mu.Unlock()
-	actx, cancel := context.WithTimeout(ctx, actionTimeout)
-	defer cancel()
-	err := errors.Join(c.act.Network.ApplyRole(actx, target, CostNormal), c.act.Data.Demote(actx))
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.cost, c.st.Cost = CostNormal, 0
-	c.lastReconcile = c.clock.Now()
-	if err != nil {
-		c.unclean = true
-		c.saveLocked()
-		c.setRoleLocked(RoleFault, fmt.Sprintf("%s; demotion failed: %v", reason, err))
-		c.log.Error("demotion failed: not released", "err", err)
-		return
-	}
-	c.released, c.unclean, c.dataClean = true, false, true
-	c.ospfFault = ospfCause
-	c.saveLocked()
-	c.setRoleLocked(target, reason)
-	c.log.Warn("demoted: the service is released", "role", string(target), "reason", reason)
-}
-
-func (c *Controller) setRole(r Role, reason string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.setRoleLocked(r, reason)
-}
-
-func (c *Controller) setRoleLocked(r Role, reason string) {
-	if c.role == r {
-		return
-	}
-	c.transition = Transition{From: c.role, To: r, At: wall(c.clock.Now()), Reason: reason}
-	c.log.Info("role", "from", string(c.role), "to", string(r), "reason", reason)
-	c.role = r
-	c.kickSend()
-}
-
-func (c *Controller) setDetail(d string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if d != c.detail && d != "" {
-		c.log.Info(d)
-	}
-	c.detail = d
-}
-
-// ---------------------------------------------------------------- requests
-
-// handle runs a control request in the decision loop.
-func (c *Controller) handle(ctx context.Context, r request) {
-	switch r.kind {
-	case "switchover":
-		accepted, reason := c.switchoverCheck()
-		r.reply <- response{Accepted: accepted, Reason: reason}
-		if accepted {
-			c.demote(ctx, RoleStandby, "switchover requested", false)
-		}
-	case "maintenance":
-		c.setMaintenance(r.on)
-		r.reply <- response{Accepted: true, status: c.Status()}
-	}
-}
-
-// switchoverCheck: only the active node switches over, to a peer that can
-// take over.
-func (c *Controller) switchoverCheck() (bool, string) {
-	now := c.clock.Now()
-	c.mu.Lock()
-	v := c.viewLocked(now)
-	c.mu.Unlock()
-	switch {
-	case v.role != RoleActive:
-		return false, "this node is " + string(v.role) + ", not active"
-	case !v.peerAlive:
-		return false, "the peer is not heard"
-	case !v.peerReady():
-		return false, fmt.Sprintf("the peer cannot take over (role %s, OSPF Full %t, healthy %t, clock synced %t)",
-			v.peer.Role, v.peer.OSPF.Full, v.peer.Health.OK, v.peer.Chrony)
-	}
-	return true, "demoting; the peer promotes when it sees the release"
-}
-
-// setMaintenance turns the pair's maintenance mode on or off. The change
-// carries a version above both nodes' so it wins on the peer too.
-func (c *Controller) setMaintenance(on bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.st.MaintVer = max(c.st.MaintVer, c.peer.hb.MaintVer) + 1
-	c.st.Maintenance = on
-	c.saveLocked()
-	c.log.Warn("maintenance mode", "on", on)
-	c.kickSend()
-}
-
-// ------------------------------------------------------------------ async
-
-// async runs f beside the decision loop, one at a time per name.
-func (c *Controller) async(name string, timeout time.Duration, f func(context.Context)) {
-	c.asyncMu.Lock()
-	defer c.asyncMu.Unlock()
-	if _, busy := c.running[name]; busy {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	c.running[name] = cancel
-	c.asyncWG.Add(1)
-	go func() {
-		defer c.asyncWG.Done()
-		defer func() {
-			cancel()
-			c.asyncMu.Lock()
-			delete(c.running, name)
-			c.asyncMu.Unlock()
-		}()
-		f(ctx)
-	}()
-}
-
-// stopAsync cancels what runs beside the loop (before a role change).
-func (c *Controller) stopAsync() {
-	c.asyncMu.Lock()
-	defer c.asyncMu.Unlock()
-	for _, cancel := range c.running {
-		cancel()
-	}
 }

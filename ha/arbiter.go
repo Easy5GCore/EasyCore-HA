@@ -101,10 +101,10 @@ type LSDB struct {
 // Holder is a router whose router-LSA carries floating /32s.
 type Holder struct {
 	Router netip.Addr
-	// Cost is its lowest floating stub cost.
-	Cost  int
-	Addrs []netip.Addr
-	Age   int
+	// Cost and MaxCost are its lowest and highest floating stub costs.
+	Cost, MaxCost int
+	Addrs         []netip.Addr
+	Age           int
 }
 
 // Assessment is what one LSDB reading says about the pair.
@@ -187,9 +187,10 @@ func floatingStubs(r RouterLSA, floating map[netip.Addr]bool) *Holder {
 			continue
 		}
 		if h == nil {
-			h = &Holder{Router: r.Router, Cost: l.Cost, Age: r.Age}
+			h = &Holder{Router: r.Router, Cost: l.Cost, MaxCost: l.Cost, Age: r.Age}
 		}
 		h.Cost = min(h.Cost, l.Cost)
+		h.MaxCost = max(h.MaxCost, l.Cost)
 		if !slices.Contains(h.Addrs, l.ID) {
 			h.Addrs = append(h.Addrs, l.ID)
 		}

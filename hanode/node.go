@@ -60,6 +60,16 @@ type Node struct {
 	// Link is this node's address inside the encrypted pair link (WireGuard
 	// ha0): heartbeats, database replication, file sync. Not announced.
 	Link netip.Addr `yaml:"link"`
+	// UpstreamRID is the router ID of the pair's upstream router (the
+	// transit network's DR): the HA controller's walk of the OSPF database
+	// must reach it for this node to count as attached. Set at adopt and
+	// join (or with ha set-upstream); the controller refuses to run without
+	// it, renders do not need it.
+	UpstreamRID netip.Addr `yaml:"upstream_rid,omitempty"`
+	// TransitBFD turns OSPF BFD on the transit interface back on for this
+	// node (off on HA nodes by default until it is tested with the
+	// upstream router: it is live the moment it is enabled).
+	TransitBFD bool `yaml:"transit_bfd,omitempty"`
 	// Peer is the other node of the pair.
 	Peer Peer `yaml:"peer"`
 }
@@ -118,6 +128,9 @@ func (n Node) Validate() error {
 	}
 	if n.Management == n.Peer.Management || n.Transit == n.Peer.Transit || n.Loopback == n.Peer.Loopback || n.Link == n.Peer.Link {
 		return errors.New("this node and its peer share an address")
+	}
+	if n.UpstreamRID.IsValid() && (!n.UpstreamRID.Is4() || n.UpstreamRID == n.Transit || n.UpstreamRID == n.Peer.Transit) {
+		return errors.New("upstream_rid: the upstream router's IPv4 router ID, not one of the pair's")
 	}
 	return nil
 }

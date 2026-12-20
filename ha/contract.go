@@ -3,15 +3,24 @@
 // service /32s and runs the core; the standby holds the same configuration and
 // replicated data with its services stopped and no service addresses.
 //
+// There is no fencing: nothing in the pair reaches a hypervisor. Split brain
+// is prevented inside each VM (plan 3): a node promotes only when the
+// routers' own view, recomputed from the OSPF link-state database, shows no
+// other routed holder of the floating addresses (arbiter.go); an active node
+// that is outranked, isolated or unhealthy gives the service up by itself,
+// blocking its floating-source egress first (the guard); and one supervisor
+// feeds the systemd watchdog and the softdog only while the controller is
+// demonstrably working (supervisor.go).
+//
 // This file is the contract between the controller and the parts it drives:
 // the network and services (package hanet) and the databases (package hadb).
-// The controller decides; Actions carry the decisions out. Every Actions method
-// is idempotent: the controller calls them again from its reconcile loop.
+// Every side effect those parts make goes through Permit (gate.go).
 package ha
 
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"time"
 )
 
@@ -27,99 +36,141 @@ const (
 	RoleFault     Role = "fault" // cannot serve; never promotes until healthy
 )
 
-// Floating-interface OSPF costs. A node always promotes with CostPromoted, so
-// it wins over a stale LSA of a peer that died silently, and returns to
-// CostNormal once its own LSDB shows the peer's router-LSA without the
-// floating stubs.
+// holding: the role holds (or is taking or giving up) the service.
+func holding(r Role) bool { return r == RoleActive || r == RolePromoting || r == RoleDemoting }
+
+// Mode is how a node gives the service up (plan 3.5).
+type Mode string
+
+// Demotion modes.
 const (
-	CostNormal   = 10
-	CostPromoted = 5
+	// ModeRelease stops the services in order (the MME and AMF last, so
+	// their goodbyes go out), then turns the guard on and removes the
+	// addresses. Switchover and D4.
+	ModeRelease Mode = "release"
+	// ModeKill turns the guard on first, kills the services by cgroup and
+	// deletes the addresses by netlink: for when the peer may already
+	// serve (D1-D3, S1, an abandoned action).
+	ModeKill Mode = "kill"
 )
 
-// OSPF is this node's OSPF view, for the rules and the UI.
-type OSPF struct {
-	// Full is true when this node has a Full adjacency with the DR or BDR
-	// on the transit network.
-	Full bool `json:"full"`
-	// PeerStubsGone is true when the peer's router-LSA in this node's LSDB
-	// carries none of the floating stub links (or the peer has no LSA).
-	PeerStubsGone bool `json:"peer_stubs_gone"`
+// Routing is one reading of this node's routing view (every second).
+type Routing struct {
+	// LSDB is area 0's link-state database.
+	LSDB LSDB
+	// Floating is the pair's floating /32 set (from the replicated
+	// configuration).
+	Floating []netip.Addr
+	// Local are the floating addresses present on this node's interfaces.
+	Local []netip.Addr
+	// DR is the designated router's router ID on the transit network
+	// (zero: none or unknown).
+	DR netip.Addr
 }
 
-// Health is the state of this node's services and data.
+// Health is the state of this node's services and data (every 5 s).
 type Health struct {
-	// OK is true when every critical unit is active (or, on a standby,
-	// ready to start) and the databases answer.
+	// OK is true when every critical check passes (on a standby: the
+	// units are ready to start).
 	OK bool `json:"ok"`
-	// Failing lists the critical units that have not been active for the
-	// failure window (active node only).
+	// Failing lists the critical checks that have failed for their window
+	// (active node only): units not active for the unit-failure time, the
+	// write probe.
 	Failing []string `json:"failing,omitempty"`
 	// Detail is a short reason for the UI when !OK.
 	Detail string `json:"detail,omitempty"`
+	// Invariants lists the HA invariants that do not hold (graceful-restart
+	// under router ospf, ...).
+	Invariants []string `json:"invariants,omitempty"`
+	// Guard is the egress guard table's state: "on", "off" or "" (unknown).
+	Guard string `json:"guard,omitempty"`
 }
 
 // Position is how far a node's replicated data has got: comparable between
-// the two nodes of a pair, for the "data current" precondition.
+// the two nodes of a pair.
 type Position struct {
-	// MariaDB is the node's gtid_current_pos (applied on a replica,
-	// written on a primary).
+	// MariaDB is the node's gtid_current_pos.
 	MariaDB string `json:"mariadb"`
-	// Mongo is the optime of the last applied operation.
-	Mongo time.Time `json:"mongo"`
+	// Mongo is the optime of the last applied operation: its wall time,
+	// increment and election term.
+	Mongo     time.Time `json:"mongo"`
+	MongoInc  uint32    `json:"mongo_inc,omitempty"`
+	MongoTerm int64     `json:"mongo_term,omitempty"`
 }
 
-// Network applies a role to the network and the services.
+// Network applies roles to the network and the services. Each method that
+// changes the host checks Permit(ctx) before every change it makes and
+// stops at the first refusal.
 type Network interface {
-	// ApplyRole makes the host match role with the given floating-interface
-	// OSPF cost. For RoleActive: render and apply frr.conf for the active
-	// role and cost, write the floating-address networkd drop-ins under
-	// /run and reload networkd, create the active marker and start the
-	// active target. For RoleStandby/RoleFault: the reverse in the reverse
-	// order (stop the target, remove the marker, remove the drop-ins,
-	// render frr.conf for the standby role). Idempotent.
-	ApplyRole(ctx context.Context, role Role, cost int) error
-	// OSPF reports this node's OSPF view (vtysh JSON).
-	OSPF(ctx context.Context) (OSPF, error)
-	// Health reports the services' state. failWindow is how long a
-	// critical unit may be not active before it counts as failing.
+	// Routing reads the LSDB, the floating set, the local floating
+	// addresses and the transit DR. An error is an "unknown" reading.
+	Routing(ctx context.Context) (Routing, error)
+	// Health reports the services' state and the HA invariants for role.
+	// failWindow is how long a critical unit may be not active before it
+	// counts as failing.
 	Health(ctx context.Context, role Role, failWindow time.Duration) (Health, error)
+	// Guard creates (on) or deletes (off) the egress guard: packets from a
+	// floating source leaving through any interface but lo are dropped.
+	// The controller is its only writer.
+	Guard(ctx context.Context, on bool) error
+	// Activate makes the host active with the given floating cost: frr.conf
+	// with the cost, the floating addresses, the marker, the active
+	// target. The guard is already off. Idempotent (the reconcile calls it
+	// again, which also restores a wrong cost).
+	Activate(ctx context.Context, cost int) error
+	// Standby makes a node that holds nothing match its role (standby or
+	// fault): guard on, target stopped, no marker, no floating drop-ins or
+	// addresses, frr.conf for the standby. Idempotent.
+	Standby(ctx context.Context, role Role) error
+	// Release gives the service up in release mode: the services stopped
+	// in order (MME and AMF last), guard on, addresses off, frr.conf for
+	// the standby.
+	Release(ctx context.Context) error
+	// Kill gives the service up in kill mode: guard on, marker removed,
+	// the target's processes killed by cgroup, the floating drop-ins
+	// removed and the addresses deleted by netlink; it returns once no
+	// target process is left and this node's own router-LSA carries no
+	// floating stub. The rest (networkd, frr.conf) is Standby's. S1 runs
+	// it too.
+	Kill(ctx context.Context) error
 }
 
 // Data moves the databases between the primary and replica roles.
 type Data interface {
-	// Promote makes this node's databases primary. forced is true for a
-	// hard failover (the peer was fenced or is stopped): MongoDB is
-	// reconfigured to this node alone. Before turning MariaDB writable it
-	// waits until the relay log is applied.
+	// Promote makes this node's databases primary. forced: the peer is not
+	// attached (or lost): MongoDB is reconfigured to this node alone at
+	// once; otherwise a graceful step-up that falls back to that after 10 s
+	// without the peer's mongod. MariaDB waits until the relay log is
+	// applied before it turns writable.
 	Promote(ctx context.Context, forced bool) error
-	// Demote makes this node's databases read-only (MariaDB read_only=ON;
-	// MongoDB steps down). It does not start replication: the active node
-	// re-seeds a returning node (Reseed on the active side).
+	// Demote makes this node's databases read-only.
 	Demote(ctx context.Context) error
-	// Enforce keeps the databases in role's mode; the controller calls it on
-	// every reconcile of a node that holds its role (ACTIVE, STANDBY, a FAULT
-	// node that holds nothing). A restarted MariaDB comes back with the
-	// configured read_only=ON, which on the active node refuses every write:
-	// the active node turns it OFF again, a standby keeps it ON; on the
-	// active node MongoDB stays the writable primary and only voter. It
-	// changes only what differs and returns what it changed (nil: nothing).
+	// Enforce keeps the databases in role's mode; it changes only what
+	// differs and returns what it changed.
 	Enforce(ctx context.Context, role Role) ([]string, error)
-	// Follow (standby) starts or checks replication from the peer.
+	// Follow (standby) starts or checks replication from the peer. A
+	// product without a database implements it as its file sync pass:
+	// Follow and CaughtUp succeeding against the active of term T is what
+	// sets this node's data term to T (the data-term hook).
 	Follow(ctx context.Context) error
-	// Reseed (active) rebuilds the peer's copy from scratch: MariaDB dump
-	// stream to the peer and replication from the matching GTID; MongoDB
-	// non-voting member re-added with an initial sync.
+	// Reseed (active) rebuilds the peer's copy from scratch.
 	Reseed(ctx context.Context) error
+	// Archive keeps this node's current data before a re-seed replaces it
+	// and returns where it went.
+	Archive(ctx context.Context, reason string) (string, error)
+	// Probe is the active node's write probe (a probe row, a journaled
+	// upsert), bounded by ctx.
+	Probe(ctx context.Context) error
 	// Position reports this node's replication position.
 	Position(ctx context.Context) (Position, error)
-	// CaughtUp reports whether this node has applied everything up to peer
-	// (the last position the peer reported while it was alive).
+	// CaughtUp reports whether this node has applied everything up to
+	// peer (the last position the peer reported).
 	CaughtUp(ctx context.Context, peer Position) (bool, error)
 }
 
 // ErrNeedsReseed (wrapped) from Data.Follow means this node's copy cannot
-// follow the active node as it is: the active node's Reseed must rebuild it.
-// The standby then asks for a re-seed in its heartbeats (NeedReseed).
+// follow the active node as it is (errant transactions, no common history):
+// the active node's Reseed must rebuild it.
 var ErrNeedsReseed = errors.New("this node's database copy must be re-seeded by the active node")
 
 // Actions is everything the controller drives.
@@ -130,8 +181,8 @@ type Actions struct {
 
 // StatusFile is where the controller publishes this node's view every second
 // (written atomically). The API reads it to choose between the normal and the
-// standby mode and to answer GET /ha/role; a missing or stale file (older
-// than StatusStale) on a paired node means "not active".
+// standby mode; a missing or stale file (older than StatusStale) on a paired
+// node means "not active".
 const (
 	StatusFile  = "/run/easyopen5gs/ha/status.json"
 	StatusStale = 5 * time.Second
@@ -139,23 +190,78 @@ const (
 
 // Status is the controller's published view.
 type Status struct {
-	Node        string    `json:"node"` // "a" or "b"
-	Role        Role      `json:"role"`
-	Term        uint64    `json:"term"`
-	Maintenance bool      `json:"maintenance"` // the pair's mode, newest change on either node wins; roles frozen
-	Updated     time.Time `json:"updated"`
-	OSPF        OSPF      `json:"ospf"`
-	Health      Health    `json:"health"`
-	Position    Position  `json:"position"`
-	Peer        PeerView  `json:"peer"`
+	Node        string `json:"node"` // "a" or "b"
+	Role        Role   `json:"role"`
+	Term        uint64 `json:"term"`
+	Cost        int    `json:"cost"`        // the floating cost this node renders: 60000 - term when active, else 65535
+	DataTerm    uint64 `json:"data_term"`   // the newest term whose data this node holds in full
+	ServedTerm  uint64 `json:"served_term"` // the newest term known to have served
+	Maintenance bool   `json:"maintenance"` // the pair's mode, newest change on either node wins
+	// Isolated: active but not attached for longer than the isolation
+	// time; this node's API refuses writes.
+	Isolated bool          `json:"isolated"`
+	Updated  time.Time     `json:"updated"`
+	Routing  RoutingStatus `json:"routing"`
+	Health   Health        `json:"health"`
+	Position Position      `json:"position"`
+	Peer     PeerView      `json:"peer"`
 	// LastTransition is the last role change of this node and why.
 	LastTransition Transition `json:"last_transition"`
-	// Detail is what the controller is doing or waiting for, when it is
-	// not simply holding its role (e.g. why a standby does not promote).
+	// Detail is what the controller is doing or waiting for.
 	Detail string `json:"detail,omitempty"`
-	// Unseeded is true on a node that joined the pair and whose databases
-	// the active node has not seeded yet: it never takes over.
+	// Unseeded: this node joined the pair and the active node has not
+	// seeded its databases yet: it never takes over.
 	Unseeded bool `json:"unseeded,omitempty"`
+	// Eligible is E (plan 3.3) for a node that is not active, with why not.
+	Eligible    bool   `json:"eligible"`
+	NotEligible string `json:"not_eligible,omitempty"`
+	// Trigger is the promotion trigger that holds now ("", "gone", "idle")
+	// and for how many seconds E, X and it have held together.
+	Trigger   string  `json:"trigger,omitempty"`
+	Confirmed float64 `json:"confirmed_s,omitempty"`
+	// Action is the action in progress (promotion, release, kill).
+	Action   *ActionStatus  `json:"action,omitempty"`
+	Watchdog WatchdogStatus `json:"watchdog"`
+	Alerts   []Alert        `json:"alerts,omitempty"`
+}
+
+// RoutingStatus is the arbiter's view for the UI.
+type RoutingStatus struct {
+	Known      bool      `json:"known"`            // the last reading succeeded and is fresh
+	ReadAt     time.Time `json:"read_at,omitzero"` // the last successful reading
+	Attached   bool      `json:"attached"`         // the walk reaches the upstream router
+	Upstream   string    `json:"upstream"`         // the upstream router's ID
+	DR         string    `json:"dr,omitempty"`     // the transit network's DR
+	Exclusive  bool      `json:"exclusive"`        // X: no holder but this node
+	PeerRouted bool      `json:"peer_routed"`      // the walk reaches the peer
+	PeerHolds  bool      `json:"peer_holds"`       // ... and it announces floating /32s
+	PeerCost   int       `json:"peer_cost,omitempty"`
+	OwnCost    int       `json:"own_cost,omitempty"` // this node's announced floating cost (0: none)
+	Foreign    []string  `json:"foreign,omitempty"`  // other routers announcing a pair /32
+	Local      []string  `json:"local,omitempty"`    // floating addresses on this node's interfaces
+}
+
+// ActionStatus is a running action.
+type ActionStatus struct {
+	Kind     string    `json:"kind"`
+	Started  time.Time `json:"started"`
+	Deadline time.Time `json:"deadline"`
+	Reason   string    `json:"reason"`
+}
+
+// WatchdogStatus is the supervisor's state.
+type WatchdogStatus struct {
+	Feeding bool   `json:"feeding"`
+	Starved string `json:"starved,omitempty"` // why it does not feed
+	Softdog string `json:"softdog"`           // armed, off, unavailable, held (reboot-loop guard)
+}
+
+// Alert is one active alert condition.
+type Alert struct {
+	Key   string    `json:"key"`
+	Level string    `json:"level"` // warning, critical
+	Text  string    `json:"text"`
+	Since time.Time `json:"since"`
 }
 
 // PeerView is what this node last heard from its peer.
@@ -163,15 +269,20 @@ type PeerView struct {
 	Node       string    `json:"node"`
 	Role       Role      `json:"role"`
 	Term       uint64    `json:"term"`
-	Management string    `json:"management"`         // the peer's management address, for the standby page link
-	SeenLink   time.Time `json:"seen_link"`          // last valid heartbeat on the pair link
-	SeenMgmt   time.Time `json:"seen_mgmt"`          // last valid heartbeat on the management path
-	BadMAC     bool      `json:"bad_mac"`            // heartbeats arrive but fail authentication
-	Lost       bool      `json:"lost"`               // no valid heartbeat on either path for the peer-lost time
-	Maint      bool      `json:"maintenance"`        // the maintenance flag the peer last reported
-	Unseeded   bool      `json:"unseeded,omitempty"` // the peer's databases were never seeded by the active node
+	DataTerm   uint64    `json:"data_term"`
+	Management string    `json:"management"` // the peer's management address, for the standby page link
+	SeenLink   time.Time `json:"seen_link"`  // last valid heartbeat on the pair link
+	SeenMgmt   time.Time `json:"seen_mgmt"`  // last valid heartbeat on the management path
+	BadMAC     bool      `json:"bad_mac"`    // heartbeats arrive but fail authentication
+	Lost       bool      `json:"lost"`       // no valid heartbeat on either path for the peer-lost time
+	Maint      bool      `json:"maintenance"`
+	Unseeded   bool      `json:"unseeded,omitempty"`
+	Attached   bool      `json:"attached"`
+	Eligible   bool      `json:"eligible"`
+	CaughtUp   bool      `json:"caught_up"`
+	Released   bool      `json:"released"`
+	IdentityOK bool      `json:"identity_ok"` // its identity hash equals this node's
 	Position   Position  `json:"position"`
-	OSPF       OSPF      `json:"ospf"`
 	Health     Health    `json:"health"`
 }
 
@@ -185,6 +296,5 @@ type Transition struct {
 
 // HeartbeatPort is the UDP port of the heartbeat between the two nodes, on
 // both paths: the pair link (node.Link <-> peer.Link, on ha0) and management
-// (node.Management <-> peer.Management). The firewall accepts it from the
-// peer's address of each path only.
+// (node.Management <-> peer.Management).
 const HeartbeatPort = 7843

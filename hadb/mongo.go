@@ -188,21 +188,42 @@ func (db *DB) waitWritable(ctx context.Context, addr string) error {
 	return nil
 }
 
-// mongoOptime is the time of the last operation this node applied; zero
-// while the node is no member of a set.
-func (db *DB) mongoOptime(ctx context.Context) (time.Time, error) {
+// optime is a MongoDB operation time: the election term, then the
+// timestamp (seconds, increment).
+type optime struct {
+	at   time.Time
+	inc  uint32
+	term int64
+}
+
+// before orders optimes (term, seconds, increment); an unknown term (0, a
+// heartbeat of an older controller) compares by the timestamp alone.
+func (o optime) before(p optime) bool {
+	if o.term != p.term && o.term != 0 && p.term != 0 {
+		return o.term < p.term
+	}
+	if !o.at.Equal(p.at) {
+		return o.at.Before(p.at)
+	}
+	return o.inc < p.inc
+}
+
+// mongoOptime is the last operation this node applied; zero while the node
+// is no member of a set.
+func (db *DB) mongoOptime(ctx context.Context) (optime, error) {
 	r, err := db.run(ctx, localMongo(), bson.D{{Key: "replSetGetStatus", Value: 1}})
 	if err != nil {
 		if c := cmdCode(err); c == codeNotYetInitialized || c == codeInvalidReplicaSetConfig {
-			return time.Time{}, nil
+			return optime{}, nil
 		}
-		return time.Time{}, err
+		return optime{}, err
 	}
-	ts, ok := asM(asM(r["optimes"])["appliedOpTime"])["ts"].(bson.Timestamp)
+	ap := asM(asM(r["optimes"])["appliedOpTime"])
+	ts, ok := ap["ts"].(bson.Timestamp)
 	if !ok {
-		return time.Time{}, errors.New("replSetGetStatus: no applied optime")
+		return optime{}, errors.New("replSetGetStatus: no applied optime")
 	}
-	return time.Unix(int64(ts.T), 0).UTC(), nil
+	return optime{at: time.Unix(int64(ts.T), 0).UTC(), inc: ts.I, term: asInt(ap["t"])}, nil
 }
 
 // mongoPromote makes this node the replica set's primary. forced: the peer
@@ -236,9 +257,21 @@ func (db *DB) mongoPromote(ctx context.Context, forced bool) error {
 		return db.forceAlone(ctx, cfg, self)
 	}
 
-	hp, perr := db.hello(ctx, peer)
-	if perr != nil {
-		return fmt.Errorf("graceful promotion needs the peer: %w", perr)
+	// Graceful: the peer released. Its mongod should answer; if it does
+	// not within 10 s, it takes no writes (the peer holds nothing), so the
+	// set is reconfigured to this node alone.
+	var hp bson.M
+	answered, _ := db.poll(ctx, peerWait, func() (bool, error) {
+		var err error
+		hp, err = db.hello(ctx, peer)
+		return err == nil, nil
+	})
+	if !answered {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		db.log.Warn("the released peer's mongod does not answer: reconfiguring the set to this node alone", "peer", peer, "after", fmt.Sprintf("%ds", peerWait))
+		return db.forceAlone(ctx, cfg, self)
 	}
 	if !asBool(hp["isWritablePrimary"]) {
 		// The peer already stepped down (Demote ran first): nobody can
@@ -358,12 +391,12 @@ func (db *DB) mongoFollow(ctx context.Context) error {
 	case c == codeNotYetInitialized:
 		return fmt.Errorf("not a member of any replica set yet: %w", ErrNeedsReseed)
 	case c == codeInvalidReplicaSetConfig:
-		return db.wipeIfPeerPrimary(ctx, peer, "removed from the set")
+		return db.reseedIfPeerPrimary(ctx, peer, "removed from the set")
 	case serr != nil:
 		return serr
 	}
 	if name := asStr(st["set"]); name != ReplSet {
-		return db.wipeIfPeerPrimary(ctx, peer, fmt.Sprintf("member of replica set %q", name))
+		return db.reseedIfPeerPrimary(ctx, peer, fmt.Sprintf("member of replica set %q", name))
 	}
 	state := asInt(st["myState"])
 	primary := ""
@@ -374,21 +407,22 @@ func (db *DB) mongoFollow(ctx context.Context) error {
 	}
 	switch {
 	case state == statePrimary:
-		return db.wipeIfPeerPrimary(ctx, peer, "primary of its own old set")
+		return db.reseedIfPeerPrimary(ctx, peer, "primary of its own old set")
 	case state == stateFatal || state == stateRemoved:
-		return db.wipeIfPeerPrimary(ctx, peer, "fatal or removed")
+		return db.reseedIfPeerPrimary(ctx, peer, "fatal or removed")
 	case primary == "":
 		return errors.New("the replica set has no primary")
 	case primary != peer:
-		return db.wipeIfPeerPrimary(ctx, peer, "follows "+primary+", not the peer")
+		return db.reseedIfPeerPrimary(ctx, peer, "follows "+primary+", not the peer")
 	}
 	return nil
 }
 
-// wipeIfPeerPrimary replaces this node's data with an empty database, but
-// only after the peer answers as the writable primary of rs0 (never with the
-// only good copy at stake).
-func (db *DB) wipeIfPeerPrimary(ctx context.Context, peer, why string) error {
+// reseedIfPeerPrimary: this node's copy cannot follow; it needs a re-seed
+// (ErrNeedsReseed: the controller archives it first, Archive moves it
+// aside), but only once the peer answers as the writable primary of rs0
+// (never with the only good copy at stake).
+func (db *DB) reseedIfPeerPrimary(ctx context.Context, peer, why string) error {
 	hp, err := db.hello(ctx, peer)
 	if err != nil {
 		return fmt.Errorf("%s, and the peer does not answer: %w", why, err)
@@ -396,46 +430,7 @@ func (db *DB) wipeIfPeerPrimary(ctx context.Context, peer, why string) error {
 	if !asBool(hp["isWritablePrimary"]) || asStr(hp["setName"]) != ReplSet {
 		return fmt.Errorf("%s, but the peer is not the writable primary of %s", why, ReplSet)
 	}
-	db.log.Warn("setting the MongoDB data aside: it cannot follow the active node", "reason", why)
-	if err := db.wipeMongo(ctx); err != nil {
-		return err
-	}
-	return fmt.Errorf("%s: data set aside: %w", why, ErrNeedsReseed)
-}
-
-// wipeMongo stops mongod, moves its data directory to <dbPath>.old (keeping
-// that one copy only) and starts mongod on an empty directory.
-func (db *DB) wipeMongo(ctx context.Context) error {
-	h, path := db.d.Host, db.d.MongoDBPath
-	old := path + ".old"
-	if err := h.Systemctl(ctx, "stop", "mongod.service"); err != nil {
-		return err
-	}
-	if h.Exists(old) {
-		if err := h.RemoveAll(old); err != nil {
-			return err
-		}
-	}
-	if err := h.Rename(path, old); err != nil {
-		return err
-	}
-	if err := h.MkdirLike(path, old); err != nil {
-		return err
-	}
-	if err := h.Systemctl(ctx, "start", "mongod.service"); err != nil {
-		return err
-	}
-	ok, err := db.poll(ctx, waitReplica, func() (bool, error) {
-		_, err := db.hello(ctx, localMongo())
-		return err == nil, nil
-	})
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return errors.New("mongod does not answer after the restart on an empty directory")
-	}
-	return nil
+	return fmt.Errorf("%s: %w", why, ErrNeedsReseed)
 }
 
 // mongoReseed (active) makes sure the peer is a healthy non-voting member:

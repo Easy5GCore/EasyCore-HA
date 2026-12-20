@@ -85,10 +85,12 @@ func (f *fakeMongo) names() []string {
 }
 
 type fakeHost struct {
-	log   []string
-	files map[string][]byte
-	pipe  []Command
-	exist map[string]bool
+	log       []string
+	files     map[string][]byte
+	pipe      []Command
+	exist     map[string]bool
+	listed    []string
+	toFileErr error
 }
 
 func newFakeHost() *fakeHost { return &fakeHost{files: map[string][]byte{}, exist: map[string]bool{}} }
@@ -126,6 +128,12 @@ func (h *fakeHost) MkdirLike(d, l string) error {
 	h.log = append(h.log, "mkdir "+d+" like "+l)
 	return nil
 }
+func (h *fakeHost) MkdirAll(d string) error { h.log = append(h.log, "mkdirall "+d); return nil }
+func (h *fakeHost) ToFile(_ context.Context, c Command, p string) error {
+	h.log = append(h.log, "tofile "+c.Name+" > "+p)
+	return h.toFileErr
+}
+func (h *fakeHost) List(string) ([]string, error) { return h.listed, nil }
 
 type fakeStore map[string]string
 
@@ -155,6 +163,7 @@ func newRig(t *testing.T, id hanode.ID) *rig {
 		Peer:  func(context.Context, string) (SQL, error) { return r.peer, nil },
 		Mongo: r.mongo, Host: r.host,
 		Sleep: func(context.Context, time.Duration) {},
+		Now:   func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) },
 	})
 	return r
 }

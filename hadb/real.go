@@ -219,10 +219,41 @@ func (osHost) Exists(path string) bool { _, err := os.Lstat(path); return err ==
 func (osHost) Rename(oldPath, newPath string) error { return os.Rename(oldPath, newPath) }
 
 func (osHost) RemoveAll(path string) error {
-	if !strings.HasSuffix(path, ".old") {
-		return fmt.Errorf("refusing to remove %s: only a set-aside copy (*.old) is removed", path)
+	if !strings.HasSuffix(path, ".old") && !strings.HasPrefix(filepath.Clean(path), ArchiveDir+"/") {
+		return fmt.Errorf("refusing to remove %s: only a set-aside copy (*.old) or an old archive is removed", path)
 	}
 	return os.RemoveAll(path)
+}
+
+func (osHost) MkdirAll(dir string) error { return os.MkdirAll(dir, 0o700) }
+
+func (osHost) List(dir string) ([]string, error) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(ents))
+	for _, e := range ents {
+		out = append(out, e.Name())
+	}
+	return out, nil
+}
+
+func (osHost) ToFile(ctx context.Context, c Command, path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, c.Name, c.Args...)
+	cmd.Env = append(os.Environ(), c.Env...)
+	var stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = f, &stderr
+	runErr := cmd.Run()
+	closeErr := f.Close()
+	if runErr != nil {
+		return fmt.Errorf("%s: %w: %s", c.Name, runErr, strings.TrimSpace(stderr.String()))
+	}
+	return closeErr
 }
 
 func (osHost) MkdirLike(dir, like string) error {

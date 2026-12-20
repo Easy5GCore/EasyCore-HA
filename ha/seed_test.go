@@ -25,11 +25,11 @@ func TestUnseededNeverPromotes(t *testing.T) {
 // The active node seeds a joined peer that is FAULT (its files are not
 // rendered before it has the data), once per seed request.
 func TestActiveSeedsAJoinedPeer(t *testing.T) {
-	r := newRig(t, withMarker(), withState(persisted{Term: 1, LastActive: true, Cost: CostNormal}))
+	r := newRig(t, activeAt(1))
 	r.wantRole(RoleActive)
 	joined := func(h *Heartbeat) { h.Role, h.Unseeded, h.NeedReseed = RoleFault, true, 42 }
 	r.run(5*time.Second, r.beats(joined))
-	r.waitAsync()
+	r.settle()
 	if n := r.data.count("reseed"); n != 1 {
 		t.Fatalf("seeded the joined peer %d times, want 1", n)
 	}
@@ -37,7 +37,7 @@ func TestActiveSeedsAJoinedPeer(t *testing.T) {
 		t.Fatalf("the seed is not acknowledged: reseeded %d", hb.Reseeded)
 	}
 	r.run(5*time.Second, r.beats(joined))
-	r.waitAsync()
+	r.settle()
 	if n := r.data.count("reseed"); n != 1 {
 		t.Fatalf("seeded the same request %d times", n)
 	}
@@ -69,13 +69,13 @@ func TestFollowFailureRequestsASeed(t *testing.T) {
 	r := newRig(t, asNodeB(), withState(persisted{Term: 1}))
 	r.data.set(func(d *fakeData) { d.followErr = ErrNeedsReseed })
 	r.run(3*time.Second, r.beats(activePeer(1)))
-	r.waitAsync()
+	r.settle()
 	first := r.c.heartbeat().NeedReseed
 	if first == 0 {
 		t.Fatal("no seed request after the copy failed to follow")
 	}
 	r.run(3*time.Second, r.beats(activePeer(1)))
-	r.waitAsync()
+	r.settle()
 	if again := r.c.heartbeat().NeedReseed; again != first {
 		t.Fatalf("the request changed while pending: %d, then %d", first, again)
 	}
