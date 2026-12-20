@@ -157,6 +157,82 @@ func TestGoneHeardActiveNotRouted(t *testing.T) {
 	}
 }
 
+// Maintenance freezes Gone: the active's FRR stopped during maintenance
+// (an upgrade) does not count. Turning maintenance off gives the active the
+// full PeerDetached window to announce again; only then is it Gone.
+func TestMaintenanceFreezesGone(t *testing.T) {
+	setMaint := func(r *rig, on bool) {
+		r.c.mu.Lock()
+		r.c.setMaintenanceLocked(on, r.clk.Now())
+		r.c.mu.Unlock()
+	}
+	// The active announces again 20 s after maintenance off: no failover.
+	r := standbyBehind(t)
+	setMaint(r, true)
+	r.peerW(func(n *wnode) { n.attached = false }) // FRR stopped on the active
+	r.run(2*time.Minute, r.beats(activePeer(1)))
+	r.wantRole(RoleStandby)
+	setMaint(r, false)
+	r.run(20*time.Second, r.beats(activePeer(1)))
+	r.wantRole(RoleStandby)
+	if trig := r.c.Status().Trigger; trig != "" {
+		t.Fatalf("trigger %q 20 s after maintenance off", trig)
+	}
+	r.peerW(func(n *wnode) { n.attached = true })
+	r.run(time.Minute, r.beats(activePeer(1)))
+	r.wantRole(RoleStandby)
+	if r.data.count("promote") != 0 {
+		t.Fatal("promoted over an active that announced again within the window")
+	}
+	// The active does not come back: Gone after PeerDetached from maintenance off, then Confirm.
+	r = standbyBehind(t)
+	setMaint(r, true)
+	r.peerW(func(n *wnode) { n.attached = false })
+	r.run(2*time.Minute, r.beats(activePeer(1)))
+	setMaint(r, false)
+	off := r.clk.Now()
+	if !r.until(time.Minute, r.beats(activePeer(1)), isActive(r)) {
+		r.wantRole(RoleActive)
+	}
+	if el := r.clk.Now().Sub(off); el < 36*time.Second {
+		t.Fatalf("promoted %s after maintenance off: the maintenance time counted", el)
+	}
+}
+
+// Maintenance freezes D4: a check that failed through maintenance (OSPF
+// readings unknown while the operator stopped FRR) counts from its end; the
+// active does not give the service up at once when it is turned off.
+func TestMaintenanceFreezesD4(t *testing.T) {
+	r := newRig(t, activeAt(2))
+	r.run(time.Second, r.beats(nil)) // FRR ran: the pair identity is known
+	r.c.mu.Lock()
+	r.c.setMaintenanceLocked(true, r.clk.Now())
+	r.c.mu.Unlock()
+	r.net.set(func(n *fakeNetwork) { n.routingErr = errors.New("vtysh: connection refused") }) // FRR stopped
+	r.run(2*time.Minute, r.beats(nil))
+	r.wantRole(RoleActive)
+	r.c.mu.Lock()
+	r.c.setMaintenanceLocked(false, r.clk.Now())
+	r.c.mu.Unlock()
+	r.run(50*time.Second, r.beats(nil))
+	r.wantRole(RoleActive)
+	if r.net.count("release") != 0 {
+		t.Fatalf("D4 fired within UnitFail of maintenance off: %v", r.net.Calls())
+	}
+	// Still unknown a full UnitFail after maintenance off: D4, with the whole time in its text.
+	var logs bytes.Buffer
+	r.c.mu.Lock()
+	r.c.log = slog.New(slog.NewTextHandler(&logs, nil))
+	r.c.mu.Unlock()
+	r.run(15*time.Second, r.beats(nil))
+	if r.c.Role() == RoleActive || r.net.count("release") != 1 {
+		t.Fatalf("OSPF unknown for UnitFail after maintenance must be D4 (release): %v", r.net.Calls())
+	}
+	if !strings.Contains(logs.String(), "D4 unhealthy: OSPF readings unknown for 3m") {
+		t.Fatalf("the D4 reason does not give the whole time: %s", logs.String())
+	}
+}
+
 // A heard PROMOTING peer (a slow database promotion) is never Gone by the
 // detach clause: its own deadline bounds it.
 func TestPromotingPeerNotGone(t *testing.T) {

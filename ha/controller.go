@@ -86,6 +86,9 @@ type Controller struct {
 	activeDetachedSince         time.Time
 	notRoutedFor, isoFor        time.Duration
 	idleSince                   time.Time
+	// maintAt is the last tick in maintenance mode: the clocks maintenance
+	// freezes (Gone, Idle, D3, D4) count only time after it.
+	maintAt time.Time
 	goneSince                   time.Time
 	ownCostBadSince             time.Time
 	routingUnknownSince         time.Time

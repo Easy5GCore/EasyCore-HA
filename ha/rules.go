@@ -34,7 +34,8 @@ import (
 // after its addresses are gone) a floating stub in a router-LSA it
 // originated since, kills at once; FAULT if it comes back.
 //
-// Maintenance freezes Gone (but a release, the switchover), Idle, D3 and D4;
+// Maintenance freezes Gone (but a release, the switchover), Idle, D3 and D4:
+// they do not fire, and their clocks count only time outside maintenance;
 // D1, D2 and S1 always apply. Boot = STANDBY; FAULT -> STANDBY when
 // healthy; no automatic failback.
 
@@ -168,6 +169,24 @@ func (c *Controller) updateLocked(now time.Time, dt time.Duration) {
 	if c.st.Maintenance && c.st.MaintSince.IsZero() {
 		c.st.MaintSince = wall(now)
 	}
+	// Maintenance freezes Gone, Idle, D3 and D4: their clocks run only
+	// outside it. When it is turned off each starts from zero, so the
+	// operator's work (FRR stopped on the active for an upgrade, say) does
+	// not count: the active has the full window to announce again before
+	// the standby counts it gone, and no D4 window has already run out.
+	if c.st.Maintenance {
+		c.maintAt = now
+		c.notRoutedFor, c.isoFor, c.idleSince = 0, 0, time.Time{}
+	}
+}
+
+// unfrozen is the start of a window that maintenance freezes: since, or the
+// end of the last maintenance when that is later.
+func (c *Controller) unfrozen(since time.Time) time.Time {
+	if c.maintAt.After(since) {
+		return c.maintAt
+	}
+	return since
 }
 
 // ownCostOKLocked: this node's own router-LSA carries every floating /32 at
@@ -329,7 +348,7 @@ func (c *Controller) triggerLocked(now time.Time) (string, bool) {
 	}
 	attachedFor := time.Duration(0)
 	if !c.attachSince.IsZero() {
-		attachedFor = now.Sub(c.attachSince)
+		attachedFor = now.Sub(c.unfrozen(c.attachSince))
 	}
 	switch {
 	case alive && !bad && !c.idleSince.IsZero() && now.Sub(c.idleSince) >= c.cfg.Timers.Liveness && c.ranksFirstLocked():
@@ -557,16 +576,21 @@ func (c *Controller) criticalLocked(now time.Time) []string {
 	if c.healthKnownLocked(now) {
 		out = append(out, c.hd.h.Failing...)
 	}
-	if !c.healthUnknownSince.IsZero() && now.Sub(c.healthUnknownSince) >= t.UnitFail {
+	// Each window counts from the end of maintenance at the earliest (the
+	// text gives the whole time).
+	past := func(since time.Time, window time.Duration) bool {
+		return !since.IsZero() && now.Sub(c.unfrozen(since)) >= window
+	}
+	if past(c.healthUnknownSince, t.UnitFail) {
 		out = append(out, "health readings unknown for "+now.Sub(c.healthUnknownSince).Round(time.Second).String())
 	}
-	if !c.routingUnknownSince.IsZero() && now.Sub(c.routingUnknownSince) >= t.UnitFail {
+	if past(c.routingUnknownSince, t.UnitFail) {
 		out = append(out, "OSPF readings unknown for "+now.Sub(c.routingUnknownSince).Round(time.Second).String())
 	}
-	if !c.probeBadSince.IsZero() && now.Sub(c.probeBadSince) >= t.UnitFail && c.hd.probeErr != nil {
+	if past(c.probeBadSince, t.UnitFail) && c.hd.probeErr != nil {
 		out = append(out, "database write probe failing: "+c.hd.probeErr.Error())
 	}
-	if !c.ownCostBadSince.IsZero() && now.Sub(c.ownCostBadSince) >= t.OwnCostCritical {
+	if past(c.ownCostBadSince, t.OwnCostCritical) {
 		out = append(out, fmt.Sprintf("this node's router-LSA does not carry every floating /32 at cost %d", FloatingCost(c.st.Term)))
 	}
 	return out
