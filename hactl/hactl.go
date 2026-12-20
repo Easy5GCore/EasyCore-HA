@@ -66,7 +66,9 @@ type Mode struct {
 	// Paired is true when node.yaml exists.
 	Paired bool
 	// Active is true on a single node, and on a paired node whose status
-	// file is fresh and says role "active".
+	// file is fresh and says role "active" and not isolated (an isolated
+	// active node is not attached to its routers: its API refuses writes
+	// until it is attached again or released).
 	Active bool
 	Node   hanode.Node
 }
@@ -85,7 +87,7 @@ func (c Control) Mode() (Mode, error) {
 		return Mode{}, err
 	}
 	st, fresh, _ := c.ReadStatus()
-	return Mode{Paired: true, Active: fresh && st.Role == ha.RoleActive, Node: n}, nil
+	return Mode{Paired: true, Active: fresh && st.Role == ha.RoleActive && !st.Isolated, Node: n}, nil
 }
 
 // ReadStatus reads the status file. fresh is false when the file is missing,
@@ -155,6 +157,19 @@ func (c Control) Status(ctx context.Context) (st ha.Status, stale bool, err erro
 func (c Control) Switchover(ctx context.Context) (SwitchoverResult, error) {
 	var out SwitchoverResult
 	err := c.call(ctx, http.MethodPost, "/switchover", nil, &out)
+	return out, err
+}
+
+// Force asks the controller for a forced promotion or release ("promote",
+// "release"): root only (the control socket refuses other users), audited.
+// overrideRouting (promote) also overrides X and needs the typed
+// confirmation ha.OverrideConfirm.
+func (c Control) Force(ctx context.Context, kind string, overrideRouting bool, confirm string) (SwitchoverResult, error) {
+	if kind != "promote" && kind != "release" {
+		return SwitchoverResult{}, fmt.Errorf("force: unknown action %q", kind)
+	}
+	var out SwitchoverResult
+	err := c.call(ctx, http.MethodPost, "/"+kind, ha.ForceRequest{Force: true, OverrideRouting: overrideRouting, Confirm: confirm}, &out)
 	return out, err
 }
 

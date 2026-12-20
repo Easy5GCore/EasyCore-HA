@@ -64,8 +64,9 @@ type Node struct {
 	// transit network's DR): the HA controller's walk of the OSPF database
 	// must reach it for this node to count as attached. Set at adopt and
 	// join (or with ha set-upstream); the controller refuses to run without
-	// it, renders do not need it.
-	UpstreamRID netip.Addr `yaml:"upstream_rid,omitempty"`
+	// it, renders do not need it. (No omitempty: the YAML encoder drops
+	// a netip.Addr marked omitempty even when it is set.)
+	UpstreamRID netip.Addr `yaml:"upstream_rid"`
 	// TransitBFD turns OSPF BFD on the transit interface back on for this
 	// node (off on HA nodes by default until it is tested with the
 	// upstream router: it is live the moment it is enabled).

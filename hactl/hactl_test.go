@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -75,6 +76,7 @@ func TestModeSelection(t *testing.T) {
 		{"paired, promoting is not active yet", true, act(0, ha.RolePromoting), false, true},
 		{"paired, demoting is not active", true, act(0, ha.RoleDemoting), false, true},
 		{"paired, fault", true, act(0, ha.RoleFault), false, true},
+		{"paired, isolated active refuses writes", true, func() *ha.Status { st := act(0, ha.RoleActive); st.Isolated = true; return st }(), false, true},
 	} {
 		m, err := fixture(t, tc.paired, tc.st).Mode()
 		if err != nil {
@@ -160,6 +162,14 @@ func serve(t *testing.T, c Control, seen *[]string) {
 		*seen = append(*seen, "POST /maintenance "+map[bool]string{true: "on", false: "off"}[in.On])
 		_ = json.NewEncoder(w).Encode(ha.Status{Node: "a", Maintenance: in.On})
 	})
+	for _, kind := range []string{"promote", "release"} {
+		mux.HandleFunc("POST /"+kind, func(w http.ResponseWriter, r *http.Request) {
+			var in ha.ForceRequest
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			*seen = append(*seen, fmt.Sprintf("POST /%s force=%t override=%t confirm=%q", kind, in.Force, in.OverrideRouting, in.Confirm))
+			_, _ = w.Write([]byte(`{"accepted":true}`))
+		})
+	}
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
@@ -188,7 +198,17 @@ func TestControlSocket(t *testing.T) {
 	if m, err := c.Maintenance(ctx, true); err != nil || !m.Maintenance {
 		t.Fatalf("maintenance: %+v %v", m, err)
 	}
-	want := []string{"GET /status", "POST /switchover", "POST /maintenance on"}
+	if r, err := c.Force(ctx, "promote", true, ha.OverrideConfirm); err != nil || !r.Accepted {
+		t.Fatalf("force promote: %+v %v", r, err)
+	}
+	if _, err := c.Force(ctx, "release", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Force(ctx, "kill", false, ""); err == nil {
+		t.Fatal("an unknown forced action was sent")
+	}
+	want := []string{"GET /status", "POST /switchover", "POST /maintenance on",
+		`POST /promote force=true override=true confirm="override routing"`, `POST /release force=true override=false confirm=""`}
 	if len(seen) != len(want) {
 		t.Fatalf("calls: %v", seen)
 	}
