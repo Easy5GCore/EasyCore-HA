@@ -39,6 +39,7 @@ type Controller struct {
 
 	kick   chan struct{}
 	reqs   chan request
+	ops    operatorState
 	saveCh chan struct{}
 	saveMu sync.Mutex
 	fatal  chan error
@@ -131,7 +132,7 @@ type peerState struct {
 }
 
 type request struct {
-	kind  string // "switchover", "maintenance", "promote", "release"
+	kind  string // "switchover", "maintenance", "promote", "release", "reseed"
 	on    bool
 	force *forceRequest
 	reply chan response
@@ -521,6 +522,7 @@ func (c *Controller) receive(p path, from netip.Addr, pkt []byte) {
 // notePeerLocked records what a heartbeat proves: the peer's terms, its
 // GTP-C counters, a re-seed done, the maintenance mode.
 func (c *Controller) notePeerLocked(hb Heartbeat) {
+	c.noteAskLocked(hb)
 	dirty := false
 	if hb.Term > c.st.PeerTerm {
 		c.st.PeerTerm = hb.Term
@@ -629,6 +631,7 @@ func (c *Controller) heartbeat() Heartbeat {
 		HealthDemoted: !c.st.HealthDemotion.IsZero() && now.Sub(c.st.HealthDemotion) < c.cfg.Timers.FlapHold,
 		Identity:      c.ident,
 		NeedReseed:    c.st.NeedReseed, Reseeded: c.st.PeerReseeded, Unseeded: c.st.Unseeded,
+		AskReseed: c.askLocked(now), Upstream: c.cfg.Upstream.String(), TransitBFD: c.cfg.Node.TransitBFD,
 		Maint: c.st.Maintenance, MaintVer: c.st.MaintVer,
 		GTPCRestart: c.data.restart,
 	}
@@ -690,6 +693,7 @@ func (c *Controller) Status() Status {
 		pv.Attached, pv.Eligible, pv.CaughtUp, pv.Released = h.Attached, h.Eligible, h.CaughtUp, h.Released
 		pv.IdentityOK = c.ident != "" && h.Identity == c.ident
 		pv.Position, pv.Health = h.Position, h.Health
+		pv.Upstream, pv.TransitBFD, pv.NeedReseed = h.Upstream, h.TransitBFD, h.NeedReseed
 	}
 	rs := RoutingStatus{Known: c.routingKnownLocked(now), ReadAt: wall(c.rd.at), Upstream: c.cfg.Upstream.String()}
 	if c.rd.ok {
@@ -732,6 +736,8 @@ func (c *Controller) Status() Status {
 		LastTransition: c.transition,
 		Detail:         detail,
 		Unseeded:       c.st.Unseeded,
+		NeedReseed:     c.st.NeedReseed,
+		ReseedAsk:      c.askLocked(now),
 		Eligible:       c.eligible,
 		NotEligible:    c.notEligible,
 		Trigger:        c.trigger,

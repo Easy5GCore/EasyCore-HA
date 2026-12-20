@@ -21,6 +21,7 @@ import (
 //	GET  /status       -> Status
 //	POST /switchover   -> {"accepted": bool, "reason": string} (active node only)
 //	POST /maintenance  {"on": bool} -> Status
+//	POST /reseed       -> {"accepted": bool, "reason": string} (operator.go)
 //	POST /promote      {"force": true, "override_routing": bool, "confirm": string} (root only)
 //	POST /release      {"force": true} (root only)
 //
@@ -83,6 +84,14 @@ func (c *Controller) serveControl(ctx context.Context, l net.Listener) {
 			return
 		}
 		writeJSON(w, http.StatusOK, resp.status)
+	})
+	mux.HandleFunc("POST /reseed", func(w http.ResponseWriter, r *http.Request) {
+		resp, err := c.request(r.Context(), request{kind: "reseed"})
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, SwitchoverResult{Reason: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, SwitchoverResult{Accepted: resp.Accepted, Reason: resp.Reason})
 	})
 	mux.HandleFunc("POST /promote", func(w http.ResponseWriter, r *http.Request) {
 		var body ForceRequest
