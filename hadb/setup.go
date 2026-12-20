@@ -28,6 +28,12 @@ func (db *DB) serverID() int {
 	return 1
 }
 
+// ReplicaNetTimeout (seconds) bounds the replica's connect and read on the
+// pair link: a promotion's STOP REPLICA waits for a connect attempt to the
+// dead active to time out (T10 on the throwaway pair: 44 s with MariaDB's
+// default of 60 s).
+const ReplicaNetTimeout = 10
+
 // RenderMariaDBDropIn is the MariaDB configuration of an HA node: binary log
 // with GTIDs over the pair link, read-only until the controller promotes the
 // node. A single node never gets this file.
@@ -46,6 +52,10 @@ func (db *DB) RenderMariaDBDropIn() string {
 	b.WriteString("sync_binlog = 1\n")
 	b.WriteString("innodb_flush_log_at_trx_commit = 1\n")
 	b.WriteString("read_only = ON\n")
+	// The replica's connect and read timeout (MariaDB's 60 s by default):
+	// STOP REPLICA waits for a connect to a dead active, so it bounded a
+	// promotion by up to a minute.
+	fmt.Fprintf(&b, "slave_net_timeout = %d\n", ReplicaNetTimeout)
 	return b.String()
 }
 

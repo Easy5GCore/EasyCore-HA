@@ -23,6 +23,7 @@ binlog_expire_logs_seconds = 259200
 sync_binlog = 1
 innodb_flush_log_at_trx_commit = 1
 read_only = ON
+slave_net_timeout = 10
 `
 	if a != wantA {
 		t.Errorf("node a:\n%s", a)

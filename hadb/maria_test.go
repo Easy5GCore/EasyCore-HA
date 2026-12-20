@@ -138,9 +138,13 @@ func TestMariaRejoin(t *testing.T) {
 			if (err != nil) != c.err || errors.Is(err, ErrNeedsReseed) != c.reseed {
 				t.Fatalf("err = %v", err)
 			}
-			changed := strings.Contains(strings.Join(r.local.log, "|"), "MASTER_USE_GTID=current_pos")
+			joined := strings.Join(r.local.log, "|")
+			changed := strings.Contains(joined, "MASTER_USE_GTID=current_pos")
 			if changed != c.change {
 				t.Fatalf("CHANGE MASTER %t: %q", changed, r.local.log)
+			}
+			if changed && !strings.Contains(joined, "SET GLOBAL slave_net_timeout=10|CHANGE MASTER") {
+				t.Fatalf("no replica net timeout before CHANGE MASTER: %q", r.local.log)
 			}
 			if !r.peer.closed {
 				t.Error("the peer connection was left open")
@@ -183,7 +187,10 @@ func TestMariaReseed(t *testing.T) {
 		t.Errorf("peer prelude %q", got)
 	}
 	change := "CHANGE MASTER TO MASTER_HOST='192.0.2.1', MASTER_PORT=3306, MASTER_USER='ha_repl', MASTER_PASSWORD='replpw', MASTER_USE_GTID=slave_pos, MASTER_CONNECT_RETRY=5"
-	if r.peer.log[5] != change || r.peer.log[6] != "START REPLICA" || r.peer.log[7] != "SET GLOBAL read_only=ON" {
+	// T10 on the throwaway pair: a promotion's STOP REPLICA waited 44 s for
+	// a connect to the dead active (MariaDB's 60-s default): the replica's
+	// net timeout is set before every CHANGE MASTER.
+	if r.peer.log[5] != "SET GLOBAL slave_net_timeout=10" || r.peer.log[6] != change || r.peer.log[7] != "START REPLICA" || r.peer.log[8] != "SET GLOBAL read_only=ON" {
 		t.Errorf("peer change %q", r.peer.log[5:])
 	}
 	// The dump goes local to peer; the password is in the environment only.

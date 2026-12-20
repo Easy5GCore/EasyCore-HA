@@ -8,6 +8,11 @@ import (
 )
 
 // sqlQuote makes s a SQL string literal.
+
+// setReplicaNetTimeout applies ReplicaNetTimeout before a replica starts (a
+// node whose server predates the drop-in setting gets it without a restart).
+var setReplicaNetTimeout = fmt.Sprintf("SET GLOBAL slave_net_timeout=%d", ReplicaNetTimeout)
+
 func sqlQuote(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `'`, `\'`, "\x00", `\0`, "\n", `\n`, "\r", `\r`, "\x1a", `\Z`)
 	return "'" + r.Replace(s) + "'"
@@ -169,7 +174,7 @@ func (db *DB) mariaRejoin(ctx context.Context) error {
 	}
 	change := fmt.Sprintf("CHANGE MASTER TO MASTER_HOST=%s, MASTER_PORT=%d, MASTER_USER=%s, MASTER_PASSWORD=%s, MASTER_USE_GTID=current_pos, MASTER_CONNECT_RETRY=5",
 		sqlQuote(db.node.Peer.Link.String()), MariaDBPort, sqlQuote(ReplUser), sqlQuote(repl))
-	if err := db.d.Local.Exec(ctx, change, "START REPLICA"); err != nil {
+	if err := db.d.Local.Exec(ctx, setReplicaNetTimeout, change, "START REPLICA"); err != nil {
 		return err
 	}
 	var last replicaStatus
@@ -232,7 +237,7 @@ func (db *DB) mariaReseed(ctx context.Context) error {
 	}
 	change := fmt.Sprintf("CHANGE MASTER TO MASTER_HOST=%s, MASTER_PORT=%d, MASTER_USER=%s, MASTER_PASSWORD=%s, MASTER_USE_GTID=slave_pos, MASTER_CONNECT_RETRY=5",
 		sqlQuote(db.node.Link.String()), MariaDBPort, sqlQuote(ReplUser), sqlQuote(repl))
-	if err := peer.Exec(ctx, change, "START REPLICA", "SET GLOBAL read_only=ON"); err != nil {
+	if err := peer.Exec(ctx, setReplicaNetTimeout, change, "START REPLICA", "SET GLOBAL read_only=ON"); err != nil {
 		return fmt.Errorf("peer: %w", err)
 	}
 	ok, err := db.poll(ctx, waitReplica, func() (bool, error) {
