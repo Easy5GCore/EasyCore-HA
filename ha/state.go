@@ -52,6 +52,9 @@ type persisted struct {
 	// the active side).
 	NeedReseed   uint64 `json:"need_reseed,omitempty"`
 	PeerReseeded uint64 `json:"peer_reseeded,omitempty"`
+	// AskedReseed is the active peer's last operator re-seed ask this
+	// node acted on (operator.go).
+	AskedReseed uint64 `json:"asked_reseed,omitempty"`
 	// Unseeded: this node joined the pair and the active node has not
 	// seeded its databases yet. It never promotes.
 	Unseeded bool `json:"unseeded,omitempty"`

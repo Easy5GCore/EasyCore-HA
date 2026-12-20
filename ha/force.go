@@ -46,6 +46,8 @@ func (c *Controller) handle(r request) {
 		st := c.Status()
 		c.mu.Lock()
 		r.reply <- response{Accepted: true, status: st}
+	case "reseed":
+		r.reply <- c.reseedRequestLocked(now)
 	case "promote", "release":
 		f := r.force
 		f.reply = r.reply

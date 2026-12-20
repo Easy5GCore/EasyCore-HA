@@ -212,6 +212,10 @@ type Status struct {
 	// Unseeded: this node joined the pair and the active node has not
 	// seeded its databases yet: it never takes over.
 	Unseeded bool `json:"unseeded,omitempty"`
+	// NeedReseed is this node's open re-seed request (0: none);
+	// ReseedAsk the operator's ask the active node carries to its peer.
+	NeedReseed uint64 `json:"need_reseed,omitempty"`
+	ReseedAsk  uint64 `json:"reseed_ask,omitempty"`
 	// Eligible is E (plan 3.3) for a node that is not active, with why not.
 	Eligible    bool   `json:"eligible"`
 	NotEligible string `json:"not_eligible,omitempty"`
@@ -242,6 +246,7 @@ type RoutingStatus struct {
 	OwnCost    int       `json:"own_cost,omitempty"` // this node's announced floating cost (0: none)
 	Foreign    []string  `json:"foreign,omitempty"`  // other routers announcing a pair /32
 	Local      []string  `json:"local,omitempty"`    // floating addresses on this node's interfaces
+	Floating   []string  `json:"floating,omitempty"` // the pair's floating /32 set (the service addresses)
 }
 
 // ActionStatus is a running action.
@@ -287,6 +292,12 @@ type PeerView struct {
 	IdentityOK bool      `json:"identity_ok"` // its identity hash equals this node's
 	Position   Position  `json:"position"`
 	Health     Health    `json:"health"`
+	// Upstream and TransitBFD are the peer's node.yaml settings as it
+	// reports them (empty Upstream: not reported, an older peer).
+	Upstream   string `json:"upstream,omitempty"`
+	TransitBFD bool   `json:"transit_bfd"`
+	// NeedReseed is the peer's open re-seed request (0: none).
+	NeedReseed uint64 `json:"need_reseed,omitempty"`
 }
 
 // Transition is one role change.

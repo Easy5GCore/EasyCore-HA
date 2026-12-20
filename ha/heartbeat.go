@@ -68,6 +68,13 @@ type Heartbeat struct {
 	NeedReseed uint64 `json:"need_reseed,omitempty"`
 	Reseeded   uint64 `json:"reseeded,omitempty"`
 	Unseeded   bool   `json:"unseeded,omitempty"`
+	// AskReseed (active): the operator asked for a re-seed of the peer
+	// (operator.go).
+	AskReseed uint64 `json:"ask_reseed,omitempty"`
+	// Upstream and TransitBFD are the sender's node.yaml settings, shown
+	// on the other node's page (both must carry the same upstream router).
+	Upstream   string `json:"upstream,omitempty"`
+	TransitBFD bool   `json:"transit_bfd,omitempty"`
 	// Maint is the pair's maintenance mode with its version: the higher
 	// version wins on both nodes.
 	Maint    bool   `json:"maint"`
