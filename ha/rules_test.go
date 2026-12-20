@@ -986,3 +986,77 @@ func TestIdleRankingLostHold(t *testing.T) {
 		a2.wantRole(RoleActive)
 	}
 }
+
+// T7 on the throwaway pair: heartbeats dropped on the management path only.
+// No failover, but an alert: the pair runs on one path (no alert before, so
+// the lost redundancy went unseen).
+func TestHeartbeatPathDownAlert(t *testing.T) {
+	r := standbyBehind(t)
+	r.run(15*time.Second, r.beats(activePeer(1)))
+	if r.hasAlert("heartbeat-path") {
+		t.Fatal("alert with both paths up")
+	}
+	r.run(15*time.Second, r.beats(activePeer(1), pathLink))
+	r.wantRole(RoleStandby)
+	if !r.hasAlert("heartbeat-path") {
+		t.Fatal("no heartbeat-path alert with the management path down")
+	}
+	r.run(5*time.Second, r.beats(activePeer(1)))
+	if r.hasAlert("heartbeat-path") {
+		t.Fatal("the alert stays with both paths back")
+	}
+}
+
+// T8 on the throwaway pair: ha0 down on the standby stops its replication;
+// the follow errors were only logged. After 30 s of failing replication the
+// standby alerts; the alert clears when replication works again.
+func TestReplicationBrokenAlert(t *testing.T) {
+	r := standbyBehind(t)
+	r.data.set(func(d *fakeData) { d.followErr = errors.New("mariadb: replication is not running (io=false sql=true)") })
+	r.run(20*time.Second, r.beats(activePeer(1)))
+	if r.hasAlert("replication") {
+		t.Fatal("alert before 30 s")
+	}
+	r.run(20*time.Second, r.beats(activePeer(1)))
+	r.wantRole(RoleStandby)
+	if !r.hasAlert("replication") {
+		t.Fatal("no replication alert after 40 s of failing replication")
+	}
+	r.data.set(func(d *fakeData) { d.followErr = nil })
+	r.run(15*time.Second, r.beats(activePeer(1)))
+	if r.hasAlert("replication") {
+		t.Fatal("the alert stays with replication working")
+	}
+}
+
+// T25 on the throwaway pair: maintenance on, FRR stopped on the active for
+// 2 min. The reconcile re-applied the active role every 5 s and started FRR
+// again 2 s after the operator stopped it. In maintenance the active role is
+// not re-applied (the guard and the databases' mode still are); it is again
+// once maintenance is off.
+func TestMaintenanceNoActiveReapply(t *testing.T) {
+	r := standbyBehind(t)
+	r.peerW(func(n *wnode) { n.cost = 0 })
+	if !r.until(10*time.Second, r.beats(releasedPeer(1)), isActive(r)) {
+		r.wantRole(RoleActive)
+	}
+	idle := func(h *Heartbeat) { h.Term, h.DataTerm, h.ServedTerm = 1, 2, 2 }
+	r.run(10*time.Second, r.beats(idle))
+	r.c.mu.Lock()
+	r.c.setMaintenanceLocked(true, r.clk.Now())
+	r.c.mu.Unlock()
+	r.run(time.Second, r.beats(idle))
+	before := r.net.count("activate")
+	r.run(30*time.Second, r.beats(idle))
+	r.wantRole(RoleActive)
+	if n := r.net.count("activate"); n != before {
+		t.Fatalf("the active role was re-applied %d times in maintenance", n-before)
+	}
+	r.c.mu.Lock()
+	r.c.setMaintenanceLocked(false, r.clk.Now())
+	r.c.mu.Unlock()
+	r.run(12*time.Second, r.beats(idle))
+	if r.net.count("activate") == before {
+		t.Fatal("the active role is not re-applied after maintenance")
+	}
+}

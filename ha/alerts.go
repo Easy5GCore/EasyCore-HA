@@ -52,6 +52,14 @@ func (c *Controller) standLocked(key string, on bool, level, text string) {
 }
 
 // alertsLocked evaluates the standing alerts and expires the events.
+// pathDownAlert: a heartbeat path unheard this long, while the other path
+// carries the heartbeats, raises the heartbeat-path alert.
+const pathDownAlert = 10 * time.Second
+
+// replicationAlert: the standby's replication failing this long raises the
+// replication alert.
+const replicationAlert = 30 * time.Second
+
 func (c *Controller) alertsLocked(now time.Time) {
 	for k, a := range c.alerts {
 		if !a.until.IsZero() && now.After(a.until) {
@@ -67,6 +75,24 @@ func (c *Controller) alertsLocked(now time.Time) {
 
 	c.standLocked("peer-silent-routed", lost && rKnown && a.PeerRouted, "warning",
 		"peer silent but routed: no heartbeat on either path, but the routers still reach it")
+	// One heartbeat path down while the other carries the heartbeats: no
+	// failover, but the pair has lost its path redundancy (and with the
+	// link path, ha0, its replication).
+	var downPaths []string
+	if alive && now.Sub(c.start) >= pathDownAlert {
+		for _, p := range []path{pathLink, pathMgmt} {
+			if s := c.peer.seen[p]; now.Sub(maxTime(s, c.start)) >= pathDownAlert {
+				downPaths = append(downPaths, p.String())
+			}
+		}
+	}
+	// Replication broken (T8: ha0 down): no failover, but the standby's
+	// copy falls behind; a switchover and D4 are refused meanwhile.
+	broken := c.role != RoleActive && !c.followBadSince.IsZero() && now.Sub(c.followBadSince) >= replicationAlert
+	c.standLocked("replication", broken, "warning",
+		"replication from the active is broken for "+now.Sub(c.followBadSince).Round(time.Second).String()+": "+c.followErr)
+	c.standLocked("heartbeat-path", len(downPaths) == 1, "warning",
+		"one heartbeat path is down ("+strings.Join(downPaths, ", ")+"): the peer is heard on the other only")
 	var foreign []string
 	for _, f := range a.Foreign {
 		foreign = append(foreign, fmt.Sprintf("%s (%v)", f.Router, f.Addrs))
