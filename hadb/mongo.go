@@ -374,6 +374,11 @@ func (db *DB) forceKeepPeer(ctx context.Context, cfg bson.M, self, peer string) 
 	if err := db.reconfig(ctx, localMongo(), cfg, true); err != nil {
 		return fmt.Errorf("forced reconfig to this node as the voter: %w", err)
 	}
+	// A set of more than one member waits out the election timeout (10 s)
+	// before its only voter stands; a one-member set elects itself at once.
+	if _, err := db.run(ctx, localMongo(), bson.D{{Key: "replSetStepUp", Value: 1}}); err != nil {
+		db.log.Warn("replSetStepUp after the forced reconfig (the election timeout elects this node)", "err", err)
+	}
 	return db.waitWritable(ctx, localMongo())
 }
 

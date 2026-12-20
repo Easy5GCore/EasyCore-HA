@@ -186,13 +186,19 @@ func TestMongoPromoteGracefulPeerAlreadyDemoted(t *testing.T) {
 			case name == "replSetGetConfig":
 				return cfgReply(3, member(0, hostA, 1), member(1, hostB, 0)), nil
 			case name == "replSetReconfig":
-				primary = true
+				primary = tc.members == 1 // a one-member set elects itself
+				return bson.M{"ok": 1}, nil
+			case name == "replSetStepUp" && addr == local:
+				primary = true // a kept peer: no 10 s election timeout
 				return bson.M{"ok": 1}, nil
 			}
 			return nil, errors.New("unexpected " + name)
 		}
 		if err := r.db.mongoPromote(ctx, false); err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if up := strings.Contains(strings.Join(r.mongo.names(), "|"), local+" replSetStepUp"); up != (tc.members == 2) {
+			t.Errorf("%s: replSetStepUp called %t", tc.name, up)
 		}
 		c, cfg := lastReconfig(t, r.mongo)
 		ms := asList(cfg["members"])
