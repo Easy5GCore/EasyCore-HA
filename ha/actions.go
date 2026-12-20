@@ -460,13 +460,24 @@ func (c *Controller) bgRunningLocked(kind string) bool { return c.bg[kind] != ni
 // databases' mode; a node that holds nothing is made to hold nothing.
 func (c *Controller) startReconcileLocked(now time.Time) {
 	c.lastReconcile = now
-	role, term, dataClean := c.role, c.st.Term, c.dataClean
+	role, term, dataClean, maint := c.role, c.st.Term, c.dataClean, c.st.Maintenance
 	var ownWas int
 	if a := c.rd.asm.Own; c.rd.ok && a != nil {
 		ownWas = a.Cost
 	}
 	costBad := role == RoleActive && !c.ownCostBadSince.IsZero()
 	c.launchLocked(&job{kind: "reconcile", reason: string(role)}, reconcileTimeout, func(ctx context.Context, j *job) error {
+		if role == RoleActive && maint {
+			// Maintenance: the operator may stop FRR or services on the
+			// active on purpose (an upgrade); re-applying the role would
+			// start them again within seconds. Only the guard and the
+			// databases' mode are kept.
+			c.logOnce("reconcile-maint", slog.LevelInfo, "maintenance mode: the active role is not re-applied (FRR and services are left as the operator set them)")
+			err := c.act.Network.Guard(ctx, false)
+			c.enforceData(ctx, RoleActive)
+			return err
+		}
+		c.logOnce("reconcile-maint", slog.LevelInfo, "")
 		if role == RoleActive {
 			if costBad {
 				c.log.Warn("floating OSPF cost corrected: the controller owns these frr.conf lines, a hand edit to them is undone",

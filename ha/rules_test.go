@@ -1028,3 +1028,35 @@ func TestReplicationBrokenAlert(t *testing.T) {
 		t.Fatal("the alert stays with replication working")
 	}
 }
+
+// T25 on the throwaway pair: maintenance on, FRR stopped on the active for
+// 2 min. The reconcile re-applied the active role every 5 s and started FRR
+// again 2 s after the operator stopped it. In maintenance the active role is
+// not re-applied (the guard and the databases' mode still are); it is again
+// once maintenance is off.
+func TestMaintenanceNoActiveReapply(t *testing.T) {
+	r := standbyBehind(t)
+	r.peerW(func(n *wnode) { n.cost = 0 })
+	if !r.until(10*time.Second, r.beats(releasedPeer(1)), isActive(r)) {
+		r.wantRole(RoleActive)
+	}
+	idle := func(h *Heartbeat) { h.Term, h.DataTerm, h.ServedTerm = 1, 2, 2 }
+	r.run(10*time.Second, r.beats(idle))
+	r.c.mu.Lock()
+	r.c.setMaintenanceLocked(true, r.clk.Now())
+	r.c.mu.Unlock()
+	r.run(time.Second, r.beats(idle))
+	before := r.net.count("activate")
+	r.run(30*time.Second, r.beats(idle))
+	r.wantRole(RoleActive)
+	if n := r.net.count("activate"); n != before {
+		t.Fatalf("the active role was re-applied %d times in maintenance", n-before)
+	}
+	r.c.mu.Lock()
+	r.c.setMaintenanceLocked(false, r.clk.Now())
+	r.c.mu.Unlock()
+	r.run(12*time.Second, r.beats(idle))
+	if r.net.count("activate") == before {
+		t.Fatal("the active role is not re-applied after maintenance")
+	}
+}
