@@ -1,8 +1,11 @@
 package ha
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"os"
 	"slices"
 	"strings"
@@ -856,5 +859,61 @@ func TestDefaultsFilled(t *testing.T) {
 	}
 	if !slices.Equal(r.c.restartCounterNFs(), []string{"mme", "sgwc", "smf"}) {
 		t.Fatalf("restart counter NFs %v", r.c.restartCounterNFs())
+	}
+}
+
+// The databases are kept in the role's mode on every reconcile, not only at
+// the transitions: a MariaDB restarted on the active node comes back
+// read-only (the drop-in's default), and the next reconcile (within the
+// reconcile interval) turns it writable again. A change is logged each time,
+// a failure once.
+func TestEnforceDatabaseRoleEveryReconcile(t *testing.T) {
+	var logs bytes.Buffer
+	r := newRig(t, withMarker(), withState(persisted{Term: 2, LastActive: true, Cost: CostNormal}))
+	r.c.log = slog.New(slog.NewTextHandler(&logs, nil))
+	r.wantRole(RoleActive)
+	enforced := func() []Role {
+		r.data.mu.Lock()
+		defer r.data.mu.Unlock()
+		return append([]Role(nil), r.data.enforced...)
+	}
+	r.run(11*time.Second, r.beats(nil))
+	got := enforced()
+	if len(got) < 2 {
+		t.Fatalf("enforced %v in 11 s, want every reconcile (5 s)", got)
+	}
+	for _, role := range got {
+		if role != RoleActive {
+			t.Fatalf("enforced %v on the active node", got)
+		}
+	}
+	// MariaDB restarted: the next reconcile finds it read-only and fixes it.
+	r.data.set(func(d *fakeData) { d.enforceOut = []string{"MariaDB read_only turned OFF"} })
+	r.run(6*time.Second, r.beats(nil))
+	if n := strings.Count(logs.String(), "database role re-asserted"); n != 1 {
+		t.Fatalf("logged the change %d times, want once:\n%s", n, logs.String())
+	}
+	// A failure is logged once while it lasts.
+	r.data.set(func(d *fakeData) { d.enforceErr = errors.New("mariadb: connection refused") })
+	r.run(16*time.Second, r.beats(nil))
+	if n := strings.Count(logs.String(), "keeping the databases in the role's mode"); n != 1 {
+		t.Fatalf("logged the failure %d times, want once:\n%s", n, logs.String())
+	}
+	r.wantRole(RoleActive)
+
+	// A standby keeps its databases read-only the same way.
+	s := newRig(t)
+	s.run(11*time.Second, s.beats(activePeer(1)))
+	s.waitAsync()
+	s.data.mu.Lock()
+	sb := append([]Role(nil), s.data.enforced...)
+	s.data.mu.Unlock()
+	if len(sb) < 2 {
+		t.Fatalf("standby enforced %v in 11 s, want every reconcile", sb)
+	}
+	for _, role := range sb {
+		if role != RoleStandby && role != RoleFault {
+			t.Fatalf("standby enforced %v", sb)
+		}
 	}
 }

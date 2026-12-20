@@ -96,6 +96,14 @@ type Data interface {
 	// MongoDB steps down). It does not start replication: the active node
 	// re-seeds a returning node (Reseed on the active side).
 	Demote(ctx context.Context) error
+	// Enforce keeps the databases in role's mode; the controller calls it on
+	// every reconcile of a node that holds its role (ACTIVE, STANDBY, a FAULT
+	// node that holds nothing). A restarted MariaDB comes back with the
+	// configured read_only=ON, which on the active node refuses every write:
+	// the active node turns it OFF again, a standby keeps it ON; on the
+	// active node MongoDB stays the writable primary and only voter. It
+	// changes only what differs and returns what it changed (nil: nothing).
+	Enforce(ctx context.Context, role Role) ([]string, error)
 	// Follow (standby) starts or checks replication from the peer.
 	Follow(ctx context.Context) error
 	// Reseed (active) rebuilds the peer's copy from scratch: MariaDB dump

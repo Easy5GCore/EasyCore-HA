@@ -180,6 +180,11 @@ type fakeData struct {
 	followErr  error
 	pos        Position
 	lastPeer   Position
+	// Enforce: the roles asked for (not in calls: other tests compare those
+	// sequences), and what the next calls report as changed.
+	enforced   []Role
+	enforceOut []string
+	enforceErr error
 }
 
 func newFakeData() *fakeData { return &fakeData{caughtUp: true} }
@@ -210,6 +215,15 @@ func (d *fakeData) Follow(context.Context) error {
 	defer d.mu.Unlock()
 	d.rec("follow")
 	return d.followErr
+}
+
+func (d *fakeData) Enforce(_ context.Context, role Role) ([]string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.enforced = append(d.enforced, role)
+	out := d.enforceOut
+	d.enforceOut = nil
+	return out, d.enforceErr
 }
 
 func (d *fakeData) Reseed(context.Context) error {

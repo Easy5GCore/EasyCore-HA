@@ -456,7 +456,8 @@ func (c *Controller) markReconcileDue() {
 }
 
 // reconcileActive re-applies the active role; restores the normal cost once
-// the peer's router-LSA shows no floating stubs; re-seeds a returning peer.
+// the peer's router-LSA shows no floating stubs; keeps the databases writable
+// (a restarted MariaDB comes back read-only); re-seeds a returning peer.
 func (c *Controller) reconcileActive(ctx context.Context, v view) {
 	c.markReconciled(v.now)
 	cost := v.cost
@@ -478,6 +479,7 @@ func (c *Controller) reconcileActive(ctx context.Context, v view) {
 			c.log.Info("the peer's floating stubs are gone: floating OSPF cost back to normal", "cost", cost)
 		}
 	}
+	c.enforceData(ctx, RoleActive)
 	// A standby that was primary before (a former active, the loser of a
 	// dual active) gets its databases rebuilt from this node, once per term
 	// at which it was primary.
@@ -507,7 +509,8 @@ func (c *Controller) reconcileActive(ctx context.Context, v view) {
 }
 
 // reconcileStandby re-applies the standby (or fault) role, makes sure the
-// databases are read-only once, and follows the active peer.
+// databases are read-only (demoted once, then kept read-only on every
+// reconcile), and follows the active peer.
 func (c *Controller) reconcileStandby(ctx context.Context, v view, role Role) {
 	c.markReconciled(v.now)
 	actx, cancel := context.WithTimeout(ctx, actionTimeout)
@@ -527,6 +530,9 @@ func (c *Controller) reconcileStandby(ctx context.Context, v view, role Role) {
 			c.mu.Unlock()
 		}
 	}
+	if !v.unclean {
+		c.enforceData(actx, role)
+	}
 	// Follow the active peer: a standby, and a FAULT node that holds
 	// nothing (a node that joined is FAULT until its data and files are
 	// there).
@@ -544,6 +550,27 @@ func (c *Controller) reconcileStandby(ctx context.Context, v view, role Role) {
 				c.logOnce("follow", slog.LevelError, "replication from the active peer", "err", err)
 			}
 		})
+	}
+}
+
+// enforceTimeout bounds one Data.Enforce call: it runs in the decision loop
+// on every reconcile, so a hung database must not hold the loop for long.
+const enforceTimeout = 10 * time.Second
+
+// enforceData keeps the databases in role's mode (Data.Enforce): a change is
+// logged each time it happens (it only changes what was wrong); a failure is
+// logged once until it changes or clears.
+func (c *Controller) enforceData(ctx context.Context, role Role) {
+	ectx, cancel := context.WithTimeout(ctx, enforceTimeout)
+	defer cancel()
+	changed, err := c.act.Data.Enforce(ectx, role)
+	for _, what := range changed {
+		c.log.Warn("database role re-asserted", "role", string(role), "change", what)
+	}
+	if err != nil {
+		c.logOnce("enforce", slog.LevelError, "keeping the databases in the role's mode", "role", string(role), "err", err)
+	} else {
+		c.logOnce("enforce", slog.LevelInfo, "")
 	}
 }
 
