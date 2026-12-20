@@ -27,7 +27,7 @@ peer:
   transit: 198.51.100.11
   loopback: 198.51.100.111
   link: 192.0.2.111
-  vmid: 128
+  vmid: 202
 `
 
 var t0 = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)

@@ -51,9 +51,10 @@ const (
 )
 
 // ErrNeedsReseed means this node's copy cannot follow the active node as it
-// is: the active node's Reseed must rebuild it. The controller calls Reseed
-// on the active node when Follow returns it.
-var ErrNeedsReseed = errors.New("this node's database copy must be re-seeded by the active node")
+// is: the active node's Reseed must rebuild it. It is the controller's
+// ha.ErrNeedsReseed: a standby whose Follow returns it asks the active node
+// for a re-seed.
+var ErrNeedsReseed = ha.ErrNeedsReseed
 
 // Row is one result row of a query, every column as text ("" for NULL).
 type Row map[string]string

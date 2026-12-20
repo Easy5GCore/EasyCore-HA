@@ -426,3 +426,52 @@ func TestMongoReseedNotPrimary(t *testing.T) {
 		t.Fatal("a secondary must not re-seed")
 	}
 }
+
+// A single node converted into node a: the forced promotion turns its
+// standalone mongod into the one-member set; a graceful one refuses.
+func TestMongoPromoteForcedInitiatesStandalone(t *testing.T) {
+	for _, forced := range []bool{true, false} {
+		r := newRig(t, hanode.A)
+		initiated := false
+		var cur []bson.M
+		r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+			switch name {
+			case "replSetGetConfig":
+				if !initiated {
+					return nil, &CommandError{Code: 94}
+				}
+				return cfgReply(1, cur...), nil
+			case "replSetInitiate":
+				initiated = true
+				cur = asList(asM(cmd[0].Value)["members"])
+				return bson.M{"ok": 1}, nil
+			case "hello":
+				return bson.M{"isWritablePrimary": initiated}, nil
+			}
+			return nil, errors.New("unexpected " + name)
+		}
+		err := r.db.mongoPromote(ctx, forced)
+		if !forced {
+			if err == nil || initiated {
+				t.Fatalf("graceful promotion of a standalone: err %v, initiated %t", err, initiated)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !initiated || len(cur) != 1 || cur[0]["host"] != hostA || asInt(cur[0]["votes"]) != 1 {
+			t.Fatalf("initiated %t, members %v", initiated, cur)
+		}
+		// Idempotent: promoting again changes nothing.
+		n := len(r.mongo.calls)
+		if err := r.db.mongoPromote(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range r.mongo.calls[n:] {
+			if c.name == "replSetInitiate" || c.name == "replSetReconfig" {
+				t.Fatalf("second promotion ran %s", c.name)
+			}
+		}
+	}
+}

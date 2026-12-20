@@ -21,8 +21,11 @@ const (
 	// ConfigDir holds the pair's local secrets (root only).
 	ConfigDir = "/etc/easyopen5gs/ha"
 	// WireGuardKeyFile is this node's WireGuard private key. It is created
-	// at pairing and never leaves the node; networkd reads it by path.
-	WireGuardKeyFile = ConfigDir + "/wg.key"
+	// at pairing and never leaves the node. networkd reads it by path as
+	// the user systemd-network, which cannot enter /etc/easyopen5gs: it
+	// lives beside the networkd files (root:systemd-network 0640), under a
+	// name the network changes never manage.
+	WireGuardKeyFile = "/etc/systemd/network/easyopen5gs-ha0.key"
 	// ActiveTargetWants is where the HA-managed units are linked to the
 	// active target.
 	ActiveTargetWants = "/etc/systemd/system/" + ActiveTarget + ".wants"
@@ -92,7 +95,7 @@ func (n Node) floating(a string) bool {
 }
 
 // CheckNetFile refuses a networkd file that would make this node something
-// it is not: an address of the peer (transit, loopback, link), or a
+// it is not: an address of the peer (management, transit, loopback, link), or a
 // floating service address in a persistent dummy file (those live only
 // under /run, written when the node is active).
 func (n Node) CheckNetFile(name, content string) error {
@@ -102,7 +105,7 @@ func (n Node) CheckNetFile(name, content string) error {
 			continue
 		}
 		switch p.Addr() {
-		case n.Peer.Transit, n.Peer.Loopback, n.Peer.Link:
+		case n.Peer.Management, n.Peer.Transit, n.Peer.Loopback, n.Peer.Link:
 			return fmt.Errorf("%s: address %s belongs to the peer node, not to this one (%s)", name, p.Addr(), n.ID)
 		}
 		if isDummyFile(content) && n.floating(m[1]) {

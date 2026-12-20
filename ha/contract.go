@@ -11,6 +11,7 @@ package ha
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -108,6 +109,11 @@ type Data interface {
 	CaughtUp(ctx context.Context, peer Position) (bool, error)
 }
 
+// ErrNeedsReseed (wrapped) from Data.Follow means this node's copy cannot
+// follow the active node as it is: the active node's Reseed must rebuild it.
+// The standby then asks for a re-seed in its heartbeats (NeedReseed).
+var ErrNeedsReseed = errors.New("this node's database copy must be re-seeded by the active node")
+
 // Fencer reads and stops the peer VM through the hypervisor (Proxmox).
 type Fencer interface {
 	// PeerState is the peer VM's state: "running", "stopped", "paused",
@@ -138,7 +144,7 @@ type Status struct {
 	Node        string    `json:"node"` // "a" or "b"
 	Role        Role      `json:"role"`
 	Term        uint64    `json:"term"`
-	Maintenance bool      `json:"maintenance"`
+	Maintenance bool      `json:"maintenance"` // the pair's mode, newest change on either node wins; roles frozen
 	Updated     time.Time `json:"updated"`
 	OSPF        OSPF      `json:"ospf"`
 	Health      Health    `json:"health"`
@@ -146,6 +152,15 @@ type Status struct {
 	Peer        PeerView  `json:"peer"`
 	// LastTransition is the last role change of this node and why.
 	LastTransition Transition `json:"last_transition"`
+	// Detail is what the controller is doing or waiting for, when it is
+	// not simply holding its role (e.g. why a standby does not promote).
+	Detail string `json:"detail,omitempty"`
+	// FenceError is the last fencing or hypervisor failure; cleared when
+	// fencing next succeeds or the peer is heard again.
+	FenceError string `json:"fence_error,omitempty"`
+	// Unseeded is true on a node that joined the pair and whose databases
+	// the active node has not seeded yet: it never takes over.
+	Unseeded bool `json:"unseeded,omitempty"`
 }
 
 // PeerView is what this node last heard from its peer.
@@ -153,10 +168,13 @@ type PeerView struct {
 	Node       string    `json:"node"`
 	Role       Role      `json:"role"`
 	Term       uint64    `json:"term"`
-	Management string    `json:"management"` // the peer's management address, for the standby page link
-	SeenLink   time.Time `json:"seen_link"`  // last valid heartbeat on the pair link
-	SeenMgmt   time.Time `json:"seen_mgmt"`  // last valid heartbeat on the management path
-	BadMAC     bool      `json:"bad_mac"`    // heartbeats arrive but fail authentication
+	Management string    `json:"management"`         // the peer's management address, for the standby page link
+	SeenLink   time.Time `json:"seen_link"`          // last valid heartbeat on the pair link
+	SeenMgmt   time.Time `json:"seen_mgmt"`          // last valid heartbeat on the management path
+	BadMAC     bool      `json:"bad_mac"`            // heartbeats arrive but fail authentication
+	Lost       bool      `json:"lost"`               // no valid heartbeat on either path for the peer-lost time
+	Maint      bool      `json:"maintenance"`        // the maintenance flag the peer last reported
+	Unseeded   bool      `json:"unseeded,omitempty"` // the peer's databases were never seeded by the active node
 	Position   Position  `json:"position"`
 	OSPF       OSPF      `json:"ospf"`
 	Health     Health    `json:"health"`
@@ -171,7 +189,8 @@ type Transition struct {
 	Reason string    `json:"reason"`
 }
 
-// HeartbeatPort is the port of the heartbeat between the two nodes, on the
-// pair link (ha0) and on the management path. The firewall opens it on ha0
-// only to the peer's link address.
+// HeartbeatPort is the UDP port of the heartbeat between the two nodes, on
+// both paths: the pair link (node.Link <-> peer.Link, on ha0) and management
+// (node.Management <-> peer.Management). The firewall accepts it from the
+// peer's address of each path only.
 const HeartbeatPort = 7843

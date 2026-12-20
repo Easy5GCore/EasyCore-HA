@@ -137,6 +137,10 @@ func (db *DB) installMongodConf(write func(string, string, uint32) (bool, error)
 // secretPath is the node-local file of a secret.
 func secretPath(name string) string { return filepath.Join(SecretDir, name+".pass") }
 
+// SecretPath is the node-local file of the HA password name (SecretRepl,
+// SecretAdmin): the pairing copies both to the other node.
+func SecretPath(name string) string { return secretPath(name) }
+
 // secret returns a password from the node-local file, or, when the file is
 // missing, from the secret store (and writes the file).
 func (db *DB) secret(ctx context.Context, name string) (string, error) {

@@ -215,6 +215,14 @@ func (db *DB) mongoPromote(ctx context.Context, forced bool) error {
 		return err
 	}
 	cfg, err := db.getConfig(ctx, localMongo())
+	if cmdCode(err) == codeNotYetInitialized && forced {
+		// A single node converted into the first node of a pair (or a
+		// node alone that lost its set): its data becomes the set.
+		if err := db.initiateAlone(ctx, self); err != nil {
+			return err
+		}
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("this node is no member of a replica set: %w", err)
 	}
@@ -270,6 +278,20 @@ func (db *DB) mongoPromote(ctx context.Context, forced bool) error {
 	ms[pi] = voter(pm, false)
 	setMembers(cfg, ms)
 	return db.reconfig(ctx, localMongo(), cfg, false)
+}
+
+// initiateAlone turns a standalone mongod into the one-member set rs0 and
+// waits until it is the writable primary. The member host is the link
+// address, never the default host name.
+func (db *DB) initiateAlone(ctx context.Context, self string) error {
+	init := bson.D{{Key: "replSetInitiate", Value: bson.M{
+		"_id":     ReplSet,
+		"members": []any{bson.M{"_id": 0, "host": self, "votes": 1, "priority": 1}},
+	}}}
+	if _, err := db.run(ctx, localMongo(), init); err != nil {
+		return fmt.Errorf("replSetInitiate: %w", err)
+	}
+	return db.waitWritable(ctx, localMongo())
 }
 
 // forceAlone reconfigures the set to self alone, as voter, with force.
@@ -423,16 +445,7 @@ func (db *DB) mongoReseed(ctx context.Context) error {
 	self, peer := db.selfMongo(), db.peerMongo()
 	cfg, err := db.getConfig(ctx, localMongo())
 	if cmdCode(err) == codeNotYetInitialized {
-		// First conversion of a standalone: the member host is the
-		// link address, never the default host name.
-		init := bson.D{{Key: "replSetInitiate", Value: bson.M{
-			"_id":     ReplSet,
-			"members": []any{bson.M{"_id": 0, "host": self, "votes": 1, "priority": 1}},
-		}}}
-		if _, err := db.run(ctx, localMongo(), init); err != nil {
-			return fmt.Errorf("replSetInitiate: %w", err)
-		}
-		if err := db.waitWritable(ctx, localMongo()); err != nil {
+		if err := db.initiateAlone(ctx, self); err != nil {
 			return err
 		}
 		cfg, err = db.getConfig(ctx, localMongo())
