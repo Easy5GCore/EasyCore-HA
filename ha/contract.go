@@ -246,6 +246,7 @@ type RoutingStatus struct {
 	OwnCost    int       `json:"own_cost,omitempty"` // this node's announced floating cost (0: none)
 	Foreign    []string  `json:"foreign,omitempty"`  // other routers announcing a pair /32
 	Local      []string  `json:"local,omitempty"`    // floating addresses on this node's interfaces
+	Floating   []string  `json:"floating,omitempty"` // the pair's floating /32 set (the service addresses)
 }
 
 // ActionStatus is a running action.

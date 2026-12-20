@@ -714,6 +714,9 @@ func (c *Controller) Status() Status {
 		for _, l := range c.rd.r.Local {
 			rs.Local = append(rs.Local, l.String())
 		}
+		for _, f := range c.rd.r.Floating {
+			rs.Floating = append(rs.Floating, f.String())
+		}
 	}
 	detail := c.detail
 	if p.badWhy != "" && now.Sub(p.badAt) < c.cfg.Timers.PeerLost {
