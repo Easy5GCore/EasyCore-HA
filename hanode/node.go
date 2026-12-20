@@ -29,6 +29,10 @@ const (
 	NetworkDropinDir = "/run/systemd/network"
 	// ActiveTarget pulls in every HA-managed unit.
 	ActiveTarget = "easyopen5gs-ha-active.target"
+	// RenderUnit renders a standby node's files from the replicated data (a
+	// oneshot, on a timer, skipped while ActiveMarker exists). A promotion
+	// stops it: the controller owns the host from then on.
+	RenderUnit = "easyopen5gs-ha-render.service"
 )
 
 // ID names a node within its pair.
