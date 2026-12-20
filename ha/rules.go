@@ -16,9 +16,7 @@ import (
 //  1. Boot: STANDBY (fail-closed, nothing to undo).
 //  2. A STANDBY promotes when
 //     a) the peer announced "released" (switchover or a clean self-demotion),
-//     b) the peer is lost on both paths (or failed to demote) and the
-//     hypervisor shows its VM stopped, or the controller fenced it; the
-//     hypervisor unreachable or fencing failed: no promotion, FAULT;
+//     b) (a lost peer is not taken over until the routing arbiter decides),
 //     c) liveness: both alive, neither active for Liveness: the higher
 //     (term, was-last-active, replication position) promotes, tie: node a.
 //     Preconditions: OSPF Full, health OK, clock synchronised, data caught
@@ -52,7 +50,6 @@ type view struct {
 	cost         int
 	sense        sensed
 	fault        string // why this node cannot serve ("" = nothing)
-	fenceFault   string
 	reconcileDue bool
 	unseeded     bool // never seeded by the active node: never promotes
 
@@ -125,8 +122,6 @@ func (c *Controller) faultLocked(now time.Time) string {
 			d = "not healthy"
 		}
 		return "health: " + d
-	case c.fenceFault != "":
-		return c.fenceFault
 	case c.ospfFault:
 		return "self-demoted: OSPF not Full"
 	case c.promFault != "":
@@ -162,7 +157,6 @@ func (c *Controller) viewLocked(now time.Time) view {
 		c.log.Warn("peer lost on both paths", "peer", string(c.cfg.Node.Peer.ID), "last_role", string(hb.Role))
 	}
 	if !lost {
-		c.lockWaitSince = time.Time{}
 	}
 	if c.ospfFault && c.sense.ok && c.sense.ospf.Full {
 		c.ospfFault = false
@@ -212,7 +206,6 @@ func (c *Controller) viewLocked(now time.Time) view {
 		cost:         c.cost,
 		sense:        c.sense,
 		fault:        c.faultLocked(now),
-		fenceFault:   c.fenceFault,
 		reconcileDue: c.lastReconcile.IsZero() || now.Sub(c.lastReconcile) >= c.cfg.Timers.Reconcile,
 		unseeded:     c.st.Unseeded,
 		peer:         hb,
@@ -232,7 +225,7 @@ func (v view) ready() (bool, string) {
 	switch {
 	case v.unseeded:
 		// A node that joined holds no data until the active node seeded
-		// it: it must never take the service over (nor fence for it).
+		// it: it must never take the service over.
 		return false, "this node's databases have not been seeded by the active node yet"
 	case !v.sense.ok:
 		return false, "waiting for the first OSPF and health readings"
@@ -345,15 +338,6 @@ func (c *Controller) stepFault(ctx context.Context, v view) {
 		c.setRole(RoleStandby, "healthy again")
 		c.markReconcileDue()
 		return
-	}
-	// A fencing failure is retried every reconcile while the peer stays
-	// lost: when the hypervisor answers again, the failover completes.
-	if v.fenceFault != "" && v.fault == v.fenceFault && v.reconcileDue && !v.maint && (v.peerLost || (v.peerAlive && v.peer.Unclean)) {
-		if ok, _ := v.ready(); ok {
-			c.markReconciled(v.now)
-			c.failover(ctx, v)
-			return
-		}
 	}
 	if v.reconcileDue {
 		c.reconcileStandby(ctx, v, RoleFault)
@@ -624,76 +608,15 @@ func (c *Controller) retryDemote(ctx context.Context, v view) {
 
 // ------------------------------------------------------------ transitions
 
-// failover is rule 2b: the peer is lost (or failed to demote). Promote only
-// once the hypervisor shows its VM stopped, fencing it if needed.
-func (c *Controller) failover(ctx context.Context, v view) {
+// failover is rule 2b: the peer is lost (or failed to demote). Without
+// fencing nothing here proves the peer stopped serving: no takeover until
+// the routing arbiter (the OSPF view) decides.
+func (c *Controller) failover(_ context.Context, v view) {
 	reason := "the peer is lost on both paths"
 	if !v.peerLost {
 		reason = "the peer failed to demote"
 	}
-	if ok, why := c.caughtUp(ctx, v.peer.Position); !ok {
-		c.setDetail(reason + "; not promoting: " + why)
-		return
-	}
-	f := c.act.Fencer
-	if f == nil {
-		c.setFenceFault(reason+"; no promotion", errors.New("fencing is not configured"))
-		return
-	}
-	fctx, cancel := context.WithTimeout(ctx, c.cfg.Timers.FenceStop+30*time.Second)
-	defer cancel()
-	state, lock, err := f.PeerState(fctx)
-	c.setVMState(state, lock, err)
-	if err != nil {
-		c.setFenceFault(reason+"; no promotion", fmt.Errorf("hypervisor: %w", err))
-		return
-	}
-	now := c.clock.Now()
-	switch {
-	case state == "stopped":
-		c.promote(ctx, true, false, reason+"; the peer's VM is stopped")
-		return
-	case lock != "" || state == "paused":
-		c.mu.Lock()
-		if c.lockWaitSince.IsZero() {
-			c.lockWaitSince = now
-		}
-		waited := now.Sub(c.lockWaitSince)
-		c.mu.Unlock()
-		if waited < c.cfg.Timers.LockWait {
-			c.setDetail(fmt.Sprintf("%s; its VM is %s: waiting up to %s before fencing", reason, vmState(state, lock), c.cfg.Timers.LockWait))
-			return
-		}
-	case !v.peerHeard && now.Sub(c.start) < c.cfg.Timers.StartupGrace:
-		c.setDetail(fmt.Sprintf("the peer has not been heard since this controller started and its VM is %s (booting?): waiting up to %s before fencing", state, c.cfg.Timers.StartupGrace))
-		return
-	}
-	// Last check before fencing: still lost, still allowed.
-	c.mu.Lock()
-	now = c.clock.Now()
-	still := c.peerLostLocked(now) || (c.peerAliveLocked(now) && c.peer.hb.Unclean)
-	maint := c.st.Maintenance
-	c.mu.Unlock()
-	if !still || maint {
-		return
-	}
-	c.log.Warn("fencing the peer's VM", "reason", reason, "vm_state", vmState(state, lock))
-	c.setDetail("fencing the peer's VM")
-	if err := f.StopPeer(fctx, c.cfg.Timers.FenceStop); err != nil {
-		c.setFenceFault(reason+"; no promotion", fmt.Errorf("fencing failed: %w", err))
-		return
-	}
-	state, lock, err = f.PeerState(fctx)
-	c.setVMState(state, lock, err)
-	if err != nil || state != "stopped" {
-		if err == nil {
-			err = fmt.Errorf("the VM is %s after the stop", vmState(state, lock))
-		}
-		c.setFenceFault(reason+"; no promotion", fmt.Errorf("fencing not confirmed: %w", err))
-		return
-	}
-	c.log.Warn("the peer's VM is fenced (stopped)")
-	c.promote(ctx, true, false, reason+"; the peer's VM was fenced")
+	c.setDetail(reason + "; no takeover without proof that it stopped serving")
 }
 
 // caughtUp asks the databases whether this node applied everything up to
@@ -754,8 +677,7 @@ func (c *Controller) promote(ctx context.Context, forced, checkData bool, reason
 	c.st.Cost = CostPromoted
 	c.st.LastActive = true
 	c.unclean, c.dataClean, c.ospfFault = false, false, false
-	c.fenceFault, c.fenceErr, c.promFault, c.detail = "", "", "", ""
-	c.lockWaitSince = time.Time{}
+	c.promFault, c.detail = "", ""
 	c.lastReconcile = c.clock.Now()
 	c.saveLocked()
 	c.setRoleLocked(RoleActive, reason)
@@ -782,7 +704,7 @@ func (c *Controller) abortPromotion(ctx context.Context, cause error) {
 // demote gives up the service: network and services first, then the
 // databases. Only when every step succeeded does this node announce that
 // it released the service; otherwise it is FAULT and unclean, and the peer
-// fences it.
+// does not take it over.
 func (c *Controller) demote(ctx context.Context, target Role, reason string, ospfCause bool) {
 	c.stopAsync()
 	c.mu.Lock()
@@ -800,7 +722,7 @@ func (c *Controller) demote(ctx context.Context, target Role, reason string, osp
 		c.unclean = true
 		c.saveLocked()
 		c.setRoleLocked(RoleFault, fmt.Sprintf("%s; demotion failed: %v", reason, err))
-		c.log.Error("demotion failed: not released; the peer will fence this node", "err", err)
+		c.log.Error("demotion failed: not released", "err", err)
 		return
 	}
 	c.released, c.unclean, c.dataClean = true, false, true
@@ -833,35 +755,6 @@ func (c *Controller) setDetail(d string) {
 		c.log.Info(d)
 	}
 	c.detail = d
-}
-
-func (c *Controller) setFenceFault(prefix string, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.fenceErr = err.Error()
-	c.fenceFault = prefix + ": " + err.Error()
-	if c.detail != c.fenceFault {
-		c.log.Error("hard failover blocked", "reason", prefix, "err", err)
-	}
-	c.detail = c.fenceFault
-	c.setRoleLocked(RoleFault, c.fenceFault)
-}
-
-func (c *Controller) setVMState(state, lock string, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err != nil {
-		c.peer.vmState = "unknown"
-		return
-	}
-	c.peer.vmState = vmState(state, lock)
-}
-
-func vmState(state, lock string) string {
-	if lock == "" {
-		return state
-	}
-	return state + " (lock: " + lock + ")"
 }
 
 // ---------------------------------------------------------------- requests

@@ -122,20 +122,10 @@ type Data interface {
 // The standby then asks for a re-seed in its heartbeats (NeedReseed).
 var ErrNeedsReseed = errors.New("this node's database copy must be re-seeded by the active node")
 
-// Fencer reads and stops the peer VM through the hypervisor (Proxmox).
-type Fencer interface {
-	// PeerState is the peer VM's state: "running", "stopped", "paused",
-	// plus any lock ("backup", "snapshot", ...).
-	PeerState(ctx context.Context) (state, lock string, err error)
-	// StopPeer powers the peer VM off and waits until it is stopped.
-	StopPeer(ctx context.Context, timeout time.Duration) error
-}
-
 // Actions is everything the controller drives.
 type Actions struct {
 	Network Network
 	Data    Data
-	Fencer  Fencer
 }
 
 // StatusFile is where the controller publishes this node's view every second
@@ -163,9 +153,6 @@ type Status struct {
 	// Detail is what the controller is doing or waiting for, when it is
 	// not simply holding its role (e.g. why a standby does not promote).
 	Detail string `json:"detail,omitempty"`
-	// FenceError is the last fencing or hypervisor failure; cleared when
-	// fencing next succeeds or the peer is heard again.
-	FenceError string `json:"fence_error,omitempty"`
 	// Unseeded is true on a node that joined the pair and whose databases
 	// the active node has not seeded yet: it never takes over.
 	Unseeded bool `json:"unseeded,omitempty"`
@@ -186,7 +173,6 @@ type PeerView struct {
 	Position   Position  `json:"position"`
 	OSPF       OSPF      `json:"ospf"`
 	Health     Health    `json:"health"`
-	VMState    string    `json:"vm_state,omitempty"` // from the hypervisor, when last read
 }
 
 // Transition is one role change.

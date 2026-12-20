@@ -3,7 +3,6 @@ package ha
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -31,8 +30,6 @@ func pairTimers() Timers {
 		Liveness:     600 * time.Millisecond,
 		OSPFLoss:     700 * time.Millisecond,
 		UnitFail:     time.Second,
-		FenceStop:    time.Second,
-		LockWait:     2 * time.Second,
 		StartupGrace: 1500 * time.Millisecond,
 		Reconcile:    100 * time.Millisecond,
 		Gap:          250 * time.Millisecond,
@@ -87,7 +84,6 @@ type pairNode struct {
 	c      *Controller
 	net    *fakeNetwork
 	data   *fakeData
-	fence  *fakeFencer
 	clock  *pausableClock
 	cancel context.CancelFunc
 	done   chan error
@@ -149,9 +145,9 @@ func newPair(t *testing.T, s pairSetup) *pair {
 	p.relays[pathMgmt] = newRelay(t, ap(rMgmt), ap(aMgmt), ap(bMgmt))
 	mp := netip.MustParseAddr
 	nodeA := hanode.Node{ID: hanode.A, Management: aMgmt, Transit: mp("198.51.100.1"), Loopback: mp("203.0.113.1"), Link: aLink,
-		Peer: hanode.Peer{ID: hanode.B, Management: rMgmt, Transit: mp("198.51.100.2"), Loopback: mp("203.0.113.2"), Link: rLink, VMID: 101}}
+		Peer: hanode.Peer{ID: hanode.B, Management: rMgmt, Transit: mp("198.51.100.2"), Loopback: mp("203.0.113.2"), Link: rLink}}
 	nodeB := hanode.Node{ID: hanode.B, Management: bMgmt, Transit: mp("198.51.100.2"), Loopback: mp("203.0.113.2"), Link: bLink,
-		Peer: hanode.Peer{ID: hanode.A, Management: rMgmt, Transit: mp("198.51.100.1"), Loopback: mp("203.0.113.1"), Link: rLink, VMID: 100}}
+		Peer: hanode.Peer{ID: hanode.A, Management: rMgmt, Transit: mp("198.51.100.1"), Loopback: mp("203.0.113.1"), Link: rLink}}
 	p.a = p.makeNode("a", nodeA, testKey, s.activeA, s.termA, port)
 	keyB := testKey
 	if s.keyB != nil {
@@ -159,8 +155,6 @@ func newPair(t *testing.T, s pairSetup) *pair {
 	}
 	p.b = p.makeNode("b", nodeB, keyB, s.activeB, s.termB, port)
 	// Fencing a node powers its VM off: its controller stops, it holds nothing.
-	p.a.fence.onStop = func() { p.kill(p.b); p.obs.stopped("b") }
-	p.b.fence.onStop = func() { p.kill(p.a); p.obs.stopped("a") }
 	p.start(p.a)
 	p.start(p.b)
 	if !s.noSampler {
@@ -176,10 +170,10 @@ func newPair(t *testing.T, s pairSetup) *pair {
 
 func (p *pair) makeNode(id string, node hanode.Node, key []byte, active bool, term uint64, port uint16) *pairNode {
 	dir := shortDir(p.t)
-	pn := &pairNode{id: id, net: newFakeNetwork(id, p.obs), data: newFakeData(), fence: newFakeFencer("running"), clock: &pausableClock{}}
+	pn := &pairNode{id: id, net: newFakeNetwork(id, p.obs), data: newFakeData(), clock: &pausableClock{}}
 	pn.cfg = Config{
 		Node: node, Key: key,
-		Actions:           Actions{Network: pn.net, Data: pn.data, Fencer: pn.fence},
+		Actions:           Actions{Network: pn.net, Data: pn.data},
 		Log:               quietLog().With("test_node", id),
 		Timers:            pairTimers(),
 		Port:              int(port),
@@ -192,7 +186,6 @@ func (p *pair) makeNode(id string, node hanode.Node, key []byte, active bool, te
 		Clock:             pn.clock,
 		BootID:            "boot-" + id + "-1",
 		ChronySynced:      func(context.Context) (bool, error) { return true, nil },
-		LocalMACs:         func() ([]string, error) { return []string{"02:00:00:00:00:0" + id}, nil },
 		RestartCounterDir: filepath.Join(dir, "open5gs"),
 	}
 	if err := saveState(pn.cfg.StateFile, persisted{Term: term, LastActive: active}); err != nil {
@@ -345,41 +338,6 @@ func TestPairT1GracefulSwitchover(t *testing.T) {
 	}
 	time.Sleep(500 * time.Millisecond)
 	p.check()
-	for _, n := range []*pairNode{p.a, p.b} {
-		if r, s := n.fence.counts(); r != 0 || s != 0 {
-			t.Fatalf("%s used the hypervisor (reads %d stops %d) in a switchover", n.id, r, s)
-		}
-	}
-}
-
-// T2: hard failure of the active: the standby fences a running VM, or sees
-// it stopped, then promotes (forced).
-func TestPairT2HardFailure(t *testing.T) {
-	for _, vm := range []string{"running", "stopped"} {
-		t.Run("peer VM "+vm, func(t *testing.T) {
-			p := newPair(t, pairSetup{activeA: true, termA: 1})
-			p.steady()
-			start := time.Now()
-			p.kill(p.a)
-			if vm == "stopped" {
-				p.obs.stopped("a")
-				p.b.fence.set(func(f *fakeFencer) { f.state = "stopped" })
-			}
-			eventually(t, 3*time.Second, "b active", func() bool { return p.b.c.Role() == RoleActive })
-			// (the last heartbeat may have left up to one interval before start)
-			if el := time.Since(start); el < pairTimers().PeerLost-2*pairTimers().Heartbeat {
-				t.Fatalf("promoted after %s, before the peer-lost time", el)
-			}
-			_, stops := p.b.fence.counts()
-			if (vm == "running") != (stops == 1) || stops > 1 {
-				t.Fatalf("peer VM %s: %d stops", vm, stops)
-			}
-			if p.b.data.count("promote:true") != 1 {
-				t.Fatalf("data %v: want a forced promotion", p.b.data.Calls())
-			}
-			p.check()
-		})
-	}
 }
 
 // T4: the active loses OSPF Full while the peer is Full: it demotes after
@@ -395,9 +353,6 @@ func TestPairT4OSPFLoss(t *testing.T) {
 	eventually(t, 3*time.Second, "a fault, b active", roles(p, RoleFault, RoleActive))
 	if p.b.data.count("promote:false") != 1 {
 		t.Fatalf("b data %v: want a non-forced promotion (a released)", p.b.data.Calls())
-	}
-	if _, stops := p.b.fence.counts(); stops != 0 {
-		t.Fatal("b fenced a node that released")
 	}
 	p.check()
 	p.a.net.set(func(n *fakeNetwork) { n.ospf.Full = true })
@@ -426,34 +381,7 @@ func TestPairT5OnePathLost(t *testing.T) {
 		p.relays[cut].cut(false)
 		time.Sleep(200 * time.Millisecond)
 	}
-	if r, s := p.b.fence.counts(); r != 0 || s != 0 {
-		t.Fatalf("hypervisor reads %d stops %d with one path up", r, s)
-	}
 	p.check()
-}
-
-// T6: the peer is dead and the hypervisor refuses (token revoked): no
-// promotion, FAULT.
-func TestPairT6FenceError(t *testing.T) {
-	p := newPair(t, pairSetup{activeA: true, termA: 1})
-	p.steady()
-	p.b.fence.set(func(f *fakeFencer) { f.err = errors.New("401 authentication failure") })
-	p.kill(p.a)
-	eventually(t, 3*time.Second, "b fault", func() bool { return p.b.c.Role() == RoleFault })
-	deadline := time.Now().Add(1500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if p.b.c.Role() == RoleActive {
-			t.Fatal("promoted without fencing")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	st := p.b.c.Status()
-	if !strings.Contains(st.FenceError, "401") || p.b.data.count("promote") != 0 {
-		t.Fatalf("status %+v data %v", st, p.b.data.Calls())
-	}
-	if reads, _ := p.b.fence.counts(); reads < 2 {
-		t.Fatalf("hypervisor read %d times: want retries", reads)
-	}
 }
 
 // T8: both nodes boot together: exactly one active within the liveness
@@ -482,11 +410,6 @@ func TestPairT8BootTogether(t *testing.T) {
 			if !want() {
 				t.Fatalf("not stable: %s", p.desc())
 			}
-			for _, n := range []*pairNode{p.a, p.b} {
-				if _, s := n.fence.counts(); s != 0 {
-					t.Fatalf("%s fenced its peer at boot", n.id)
-				}
-			}
 			p.check()
 		})
 	}
@@ -504,15 +427,10 @@ func TestPairT12(t *testing.T) {
 		if !roles(p, RoleActive, RoleFault)() {
 			t.Fatal(p.desc())
 		}
-		for _, n := range []*pairNode{p.a, p.b} {
-			if r, s := n.fence.counts(); r != 0 || s != 0 {
-				t.Fatalf("%s: hypervisor reads %d stops %d on a key mismatch", n.id, r, s)
-			}
-		}
 		p.check()
 	})
 	// The standby's VM is paused longer than the peer-lost time: when it
-	// resumes it must not fence the active it did not hear meanwhile.
+	// resumes it must not take over from the active it did not hear meanwhile.
 	t.Run("standby paused", func(t *testing.T) {
 		p := newPair(t, pairSetup{activeA: true, termA: 1})
 		p.steady()
@@ -524,20 +442,15 @@ func TestPairT12(t *testing.T) {
 		p.relays[pathLink].dropB.Store(false)
 		p.relays[pathMgmt].dropB.Store(false)
 		time.Sleep(time.Second)
-		if r, s := p.b.fence.counts(); r != 0 || s != 0 {
-			t.Fatalf("hypervisor reads %d stops %d after a pause", r, s)
-		}
 		if !roles(p, RoleActive, RoleStandby)() {
 			t.Fatal(p.desc())
 		}
 		p.check()
 	})
-	// The active is paused (vzdump/snapshot): the standby sees it paused at
-	// the hypervisor and waits; it comes back; nothing happens.
+	// The active is paused (vzdump/snapshot); it comes back; nothing happens.
 	t.Run("active paused", func(t *testing.T) {
 		p := newPair(t, pairSetup{activeA: true, termA: 1})
 		p.steady()
-		p.b.fence.set(func(f *fakeFencer) { f.state, f.lock = "paused", "snapshot" })
 		p.relays[pathLink].dropA.Store(true)
 		p.relays[pathMgmt].dropA.Store(true)
 		p.a.clock.Pause()
@@ -546,10 +459,6 @@ func TestPairT12(t *testing.T) {
 		p.relays[pathLink].dropA.Store(false)
 		p.relays[pathMgmt].dropA.Store(false)
 		time.Sleep(time.Second)
-		reads, stops := p.b.fence.counts()
-		if reads == 0 || stops != 0 {
-			t.Fatalf("hypervisor reads %d stops %d: want reads (lost peer), no stop (paused)", reads, stops)
-		}
 		if !roles(p, RoleActive, RoleStandby)() {
 			t.Fatal(p.desc())
 		}
@@ -609,32 +518,6 @@ func TestPairDualActive(t *testing.T) {
 	}
 }
 
-// Maintenance mode set on one node freezes the pair: the peer's loss is
-// not taken over until it is lifted (on the other node).
-func TestPairMaintenanceFreeze(t *testing.T) {
-	p := newPair(t, pairSetup{activeA: true, termA: 1})
-	p.steady()
-	var st Status
-	if err := json.Unmarshal(ctl(t, p.a, http.MethodPost, "/maintenance", `{"on": true}`), &st); err != nil || !st.Maintenance {
-		t.Fatalf("maintenance on: %+v %v", st, err)
-	}
-	eventually(t, time.Second, "b in maintenance too", func() bool { return p.b.c.Status().Maintenance })
-	p.kill(p.a)
-	time.Sleep(4 * pairTimers().PeerLost)
-	if p.b.c.Role() != RoleStandby {
-		t.Fatalf("b %s in maintenance", p.b.c.Role())
-	}
-	if r, s := p.b.fence.counts(); r != 0 || s != 0 {
-		t.Fatalf("hypervisor reads %d stops %d in maintenance", r, s)
-	}
-	ctl(t, p.b, http.MethodPost, "/maintenance", `{"on": false}`)
-	eventually(t, 2*time.Second, "b active after maintenance", func() bool { return p.b.c.Role() == RoleActive })
-	if _, s := p.b.fence.counts(); s != 1 {
-		t.Fatalf("%d stops, want 1", s)
-	}
-	p.check()
-}
-
 // The control socket answers its status, refuses bad requests.
 func TestPairControlSocket(t *testing.T) {
 	p := newPair(t, pairSetup{activeA: true, termA: 1})
@@ -642,11 +525,6 @@ func TestPairControlSocket(t *testing.T) {
 	var st Status
 	if err := json.Unmarshal(ctl(t, p.a, http.MethodGet, "/status", ""), &st); err != nil || st.Role != RoleActive || st.Node != "a" {
 		t.Fatalf("status %+v %v", st, err)
-	}
-	var ft FenceTest
-	p.a.fence.set(func(f *fakeFencer) { f.macs = []string{"02:00:00:00:00:0b"} })
-	if err := json.Unmarshal(ctl(t, p.a, http.MethodPost, "/fence-test", ""), &ft); err != nil || !ft.OK {
-		t.Fatalf("fence test %+v %v", ft, err)
 	}
 	cl := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", p.a.cfg.ControlSocket)

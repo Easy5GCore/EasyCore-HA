@@ -9,7 +9,7 @@ import (
 func TestHeartbeatSealUnseal(t *testing.T) {
 	hb := Heartbeat{Node: "b", Boot: "boot", Seq: 42, Role: RoleActive, Term: 7, Released: true,
 		OSPF: OSPF{Full: true}, Health: Health{OK: true}, Chrony: true, Maint: true, MaintVer: 3,
-		MACs: []string{"02:00:00:00:00:01"}, GTPCRestart: map[string]uint8{"mme": 250}}
+		GTPCRestart: map[string]uint8{"mme": 250}}
 	pkt, err := seal(testKey, hb)
 	if err != nil {
 		t.Fatal(err)

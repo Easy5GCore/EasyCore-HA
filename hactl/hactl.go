@@ -34,12 +34,6 @@ type SwitchoverResult struct {
 	Reason   string `json:"reason"`
 }
 
-// FenceResult is the answer of POST /fence-test.
-type FenceResult struct {
-	OK     bool   `json:"ok"`
-	Detail string `json:"detail"`
-}
-
 // Control reaches the controller of this node. The zero value uses the
 // default paths.
 type Control struct {
@@ -168,13 +162,6 @@ func (c Control) Switchover(ctx context.Context) (SwitchoverResult, error) {
 func (c Control) Maintenance(ctx context.Context, on bool) (ha.Status, error) {
 	var out ha.Status
 	err := c.call(ctx, http.MethodPost, "/maintenance", map[string]bool{"on": on}, &out)
-	return out, err
-}
-
-// FenceTest asks the controller to test fencing without stopping anything.
-func (c Control) FenceTest(ctx context.Context) (FenceResult, error) {
-	var out FenceResult
-	err := c.call(ctx, http.MethodPost, "/fence-test", nil, &out)
 	return out, err
 }
 

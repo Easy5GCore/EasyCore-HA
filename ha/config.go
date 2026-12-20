@@ -19,8 +19,10 @@ const (
 	StateFile = "/var/lib/easyopen5gs/ha/state.json"
 	// PairKeyFile is the 32-byte heartbeat key (64 hex characters), 0600.
 	PairKeyFile = "/etc/easyopen5gs/ha/pair.key"
-	// FenceFile holds the Proxmox API settings for fencing, 0600.
-	FenceFile = "/etc/easyopen5gs/ha/fence.yaml"
+	// LegacyFenceFile held the Proxmox fencing settings of an earlier
+	// version. Fencing is gone: the controller deletes a leftover file at
+	// start.
+	LegacyFenceFile = "/etc/easyopen5gs/ha/fence.yaml"
 	// ControlSocket is the controller's HTTP API for easyopen5gs-api
 	// (root:easyopen5gs 0660).
 	ControlSocket = hanode.RunDir + "/control.sock"
@@ -40,11 +42,6 @@ type Timers struct {
 	OSPFLoss time.Duration
 	// UnitFail: a critical unit not active for this long counts as failing.
 	UnitFail time.Duration
-	// FenceStop is how long a fencing stop may take.
-	FenceStop time.Duration
-	// LockWait is how long a paused peer VM, or one under a backup or
-	// snapshot lock, is waited for before it is fenced.
-	LockWait time.Duration
 	// StartupGrace: a peer VM that is running but has not been heard since
 	// this controller started is given this long (it may still be booting)
 	// before it is fenced.
@@ -71,8 +68,6 @@ func DefaultTimers() Timers {
 		Liveness:     15 * time.Second,
 		OSPFLoss:     45 * time.Second,
 		UnitFail:     60 * time.Second,
-		FenceStop:    20 * time.Second,
-		LockWait:     60 * time.Second,
 		StartupGrace: 60 * time.Second,
 		Reconcile:    5 * time.Second,
 		Gap:          2 * time.Second,
@@ -94,8 +89,6 @@ func (t Timers) withDefaults() Timers {
 	set(&t.Liveness, d.Liveness)
 	set(&t.OSPFLoss, d.OSPFLoss)
 	set(&t.UnitFail, d.UnitFail)
-	set(&t.FenceStop, d.FenceStop)
-	set(&t.LockWait, d.LockWait)
 	set(&t.StartupGrace, d.StartupGrace)
 	set(&t.Reconcile, d.Reconcile)
 	set(&t.Gap, d.Gap)
@@ -129,6 +122,9 @@ type Config struct {
 	StatusFile    string // default StatusFile
 	ControlSocket string // default ControlSocket; "-" for none
 	ActiveMarker  string // default hanode.ActiveMarker
+	// LegacyFenceFile is deleted at start when it exists (default
+	// LegacyFenceFile; "-" leaves it alone).
+	LegacyFenceFile string
 	// SocketGID is the group of the control socket and the run directory
 	// (the API's group); -1 leaves them root's.
 	SocketGID int
@@ -144,9 +140,6 @@ type Config struct {
 	// ChronySynced reports whether the system clock is synchronised
 	// (default: chronyc tracking, then timedatectl).
 	ChronySynced func(ctx context.Context) (bool, error)
-	// LocalMACs lists this VM's NIC MAC addresses, sent in the heartbeats for
-	// the fencing test (default: interfaces backed by a device in sysfs).
-	LocalMACs func() ([]string, error)
 	// RestartCounterDir and RestartCounterFiles (NF -> file name in the
 	// directory, or an absolute path) are the NFs' GTP-C restart counters
 	// (defaults RestartCounterDir, DefaultRestartCounterFiles; an empty
@@ -187,6 +180,9 @@ func (c *Config) fill() error {
 	if c.ActiveMarker == "" {
 		c.ActiveMarker = hanode.ActiveMarker
 	}
+	if c.LegacyFenceFile == "" {
+		c.LegacyFenceFile = LegacyFenceFile
+	}
 	if c.Clock == nil {
 		c.Clock = systemClock{}
 	}
@@ -202,9 +198,6 @@ func (c *Config) fill() error {
 	}
 	if c.ChronySynced == nil {
 		c.ChronySynced = ChronySynced
-	}
-	if c.LocalMACs == nil {
-		c.LocalMACs = LocalMACs
 	}
 	if c.RestartCounterDir == "" {
 		c.RestartCounterDir = RestartCounterDir

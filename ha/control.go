@@ -4,13 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"slices"
-	"strings"
 	"syscall"
 	"time"
 
@@ -23,23 +21,6 @@ import (
 //	GET  /status       -> Status
 //	POST /switchover   -> {"accepted": bool, "reason": string} (active node only)
 //	POST /maintenance  {"on": bool} -> Status
-//	POST /fence-test   -> {"ok": bool, "detail": string}
-
-// FenceChecker is a Fencer that can also read the peer VM's configuration,
-// for the fencing test ("Test fencing" in the UI).
-type FenceChecker interface {
-	// PeerVMID is the hypervisor's id of the peer VM.
-	PeerVMID() int
-	// PeerMACs are the MAC addresses of the peer VM's NICs, from the
-	// hypervisor's VM configuration (lower case).
-	PeerMACs(ctx context.Context) ([]string, error)
-}
-
-// FenceTest is the result of POST /fence-test.
-type FenceTest struct {
-	OK     bool   `json:"ok"`
-	Detail string `json:"detail"`
-}
 
 // SwitchoverResult is the result of POST /switchover.
 type SwitchoverResult struct {
@@ -96,11 +77,6 @@ func (c *Controller) serveControl(ctx context.Context, l net.Listener) {
 			return
 		}
 		writeJSON(w, http.StatusOK, resp.status)
-	})
-	mux.HandleFunc("POST /fence-test", func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-		defer cancel()
-		writeJSON(w, http.StatusOK, c.FenceTest(ctx))
 	})
 	srv := &http.Server{
 		Handler:           c.authorize(mux),
@@ -172,63 +148,6 @@ func (c *Controller) request(ctx context.Context, r request) (response, error) {
 	case <-ctx.Done():
 		return response{}, errors.New("no answer from the controller")
 	}
-}
-
-// FenceTest checks the fencing settings without fencing: the hypervisor
-// answers for the peer's VM, that VM is not this node's own (none of this
-// node's NIC MACs), and its NICs are the ones the peer reports in its
-// heartbeats (the VMID is the peer's).
-func (c *Controller) FenceTest(ctx context.Context) FenceTest {
-	f := c.act.Fencer
-	if f == nil {
-		return FenceTest{Detail: "fencing is not configured (" + FenceFile + ")"}
-	}
-	state, lock, err := f.PeerState(ctx)
-	c.setVMState(state, lock, err)
-	if err != nil {
-		return FenceTest{Detail: "the hypervisor does not answer for the peer's VM: " + err.Error()}
-	}
-	fc, ok := f.(FenceChecker)
-	if !ok {
-		return FenceTest{Detail: fmt.Sprintf("the peer's VM is %s; its NICs cannot be checked with this fencer", vmState(state, lock))}
-	}
-	vmMACs, err := fc.PeerMACs(ctx)
-	if err != nil {
-		return FenceTest{Detail: fmt.Sprintf("reading VM %d's configuration: %v", fc.PeerVMID(), err)}
-	}
-	own, err := c.cfg.LocalMACs()
-	if err != nil {
-		return FenceTest{Detail: "reading this node's NIC MACs: " + err.Error()}
-	}
-	if shared := intersect(vmMACs, own); len(shared) > 0 {
-		return FenceTest{Detail: fmt.Sprintf("VM %d is this node's own VM (NIC %s): fencing would stop this node", fc.PeerVMID(), strings.Join(shared, ", "))}
-	}
-	c.mu.Lock()
-	heard, reported := c.peer.heard, slices.Clone(c.peer.hb.MACs)
-	c.mu.Unlock()
-	if !heard || len(reported) == 0 {
-		return FenceTest{Detail: fmt.Sprintf("VM %d is %s, but the peer has not reported its NIC MACs (no heartbeat yet): cannot confirm it is the peer", fc.PeerVMID(), vmState(state, lock))}
-	}
-	var missing []string
-	for _, m := range reported {
-		if !slices.Contains(vmMACs, strings.ToLower(m)) {
-			missing = append(missing, m)
-		}
-	}
-	if len(missing) > 0 {
-		return FenceTest{Detail: fmt.Sprintf("VM %d does not have the peer's NIC %s: wrong VMID or PVE node?", fc.PeerVMID(), strings.Join(missing, ", "))}
-	}
-	return FenceTest{OK: true, Detail: fmt.Sprintf("VM %d is the peer (its NICs match the peer's heartbeats) and is %s", fc.PeerVMID(), vmState(state, lock))}
-}
-
-func intersect(a, b []string) []string {
-	var out []string
-	for _, x := range a {
-		if slices.Contains(b, strings.ToLower(x)) {
-			out = append(out, x)
-		}
-	}
-	return out
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

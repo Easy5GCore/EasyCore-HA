@@ -48,13 +48,10 @@ type Controller struct {
 	unclean    bool // a demotion failed: this node may still hold the service
 	dataClean  bool // the databases were demoted since this controller started
 	ospfFault  bool // self-demoted on OSPF loss; clears when OSPF is Full again
-	fenceFault string
-	fenceErr   string
 	promFault  string
 	promFaultT time.Time
 	detail     string
 	transition Transition
-	macs       []string
 	sense      sensed
 	// Timers (monotonic readings of the clock).
 	lastPulse     time.Time
@@ -62,7 +59,6 @@ type Controller struct {
 	ospfBadSince  time.Time
 	peerGoodSince time.Time
 	noActiveSince time.Time
-	lockWaitSince time.Time
 	seedReqAt     time.Time // the last re-seed this node asked for
 	dualActive    bool
 	// The peer.
@@ -90,9 +86,8 @@ type peerState struct {
 	badAt    time.Time // last authenticated heartbeat that made no sense
 	badWhy   string
 	replay   [numPaths]replayGuard
-	retired  map[string]bool // boot ids the peer has left behind
-	lost     bool            // declared lost (logged once)
-	vmState  string
+	retired  map[string]bool  // boot ids the peer has left behind
+	lost     bool             // declared lost (logged once)
 	restart  map[string]uint8 // the last GTP-C restart counter the peer reported, by NF
 }
 
@@ -154,11 +149,6 @@ func New(cfg Config) (*Controller, error) {
 	} else {
 		c.transition = Transition{To: RoleStandby, At: c.start, Reason: "started"}
 	}
-	if macs, err := cfg.LocalMACs(); err == nil {
-		c.macs = macs
-	} else {
-		c.log.Warn("reading this VM's NIC MAC addresses", "err", err)
-	}
 	n := cfg.Node
 	c.paths[pathLink] = &hbPath{id: pathLink, local: netip.AddrPortFrom(n.Link, uint16(cfg.Port)), peer: netip.AddrPortFrom(n.Peer.Link, uint16(cfg.Port))}
 	c.paths[pathMgmt] = &hbPath{id: pathMgmt, local: netip.AddrPortFrom(n.Management, uint16(cfg.Port)), peer: netip.AddrPortFrom(n.Peer.Management, uint16(cfg.Port))}
@@ -171,6 +161,7 @@ func (c *Controller) Run(ctx context.Context) error {
 	if err := c.prepareRunDir(); err != nil {
 		return err
 	}
+	c.removeLegacyFence()
 	c.log.Info("HA controller starting", "role", c.Role(), "term", c.Term(), "port", c.cfg.Port,
 		"link", c.paths[pathLink].local.String(), "management", c.paths[pathMgmt].local.String())
 	var wg sync.WaitGroup
@@ -220,6 +211,21 @@ loop:
 		return fmt.Errorf("control socket: %w", ctlErr)
 	}
 	return nil
+}
+
+// removeLegacyFence deletes the Proxmox fencing settings an earlier version
+// kept (an API token): nothing reads them any more.
+func (c *Controller) removeLegacyFence() {
+	p := c.cfg.LegacyFenceFile
+	if p == "-" {
+		return
+	}
+	switch err := os.Remove(p); {
+	case err == nil:
+		c.log.Warn("deleted the fencing settings of an earlier version: fencing is gone, the node never reaches a hypervisor", "file", p)
+	case !errors.Is(err, os.ErrNotExist):
+		c.log.Error("deleting the fencing settings of an earlier version", "file", p, "err", err)
+	}
 }
 
 // prepareRunDir makes the run directory (status file, control socket,
@@ -424,10 +430,6 @@ func (c *Controller) receive(p path, from netip.Addr, pkt []byte) {
 		c.peer.lost = false
 		c.log.Info("peer heard again", "peer", string(hb.Node), "role", string(hb.Role), "path", p.String())
 	}
-	if c.fenceFault != "" && !c.peer.hb.Unclean {
-		// The peer is alive after all (and holds nothing): nothing to fence.
-		c.fenceFault, c.fenceErr = "", ""
-	}
 	// The pair's maintenance mode: the newer change wins; on a tie, on.
 	if hb.MaintVer > c.st.MaintVer || (hb.MaintVer == c.st.MaintVer && hb.Maint && !c.st.Maintenance) {
 		if hb.Maint != c.st.Maintenance {
@@ -483,7 +485,7 @@ func (c *Controller) heartbeat() Heartbeat {
 		Released: c.released, Unclean: c.unclean,
 		NeedReseed: c.st.NeedReseed, Reseeded: c.st.PeerReseeded, Unseeded: c.st.Unseeded,
 		Maint: c.st.Maintenance, MaintVer: c.st.MaintVer,
-		MACs: c.macs, GTPCRestart: c.sense.restart,
+		GTPCRestart: c.sense.restart,
 	}
 }
 
@@ -605,7 +607,6 @@ func (c *Controller) observeGapLocked(now time.Time) {
 		c.ospfBadSince = time.Time{}
 		c.peerGoodSince = time.Time{}
 		c.noActiveSince = time.Time{}
-		c.lockWaitSince = time.Time{}
 	}
 	c.lastPulse = now
 }
@@ -652,7 +653,6 @@ func (c *Controller) Status() Status {
 		SeenMgmt:   p.seen[pathMgmt],
 		BadMAC:     c.badMACLocked(now),
 		Lost:       c.peerLostLocked(now),
-		VMState:    p.vmState,
 	}
 	if p.heard {
 		pv.Role, pv.Term, pv.Maint, pv.Unseeded = p.hb.Role, p.hb.Term, p.hb.Maint, p.hb.Unseeded
@@ -674,7 +674,6 @@ func (c *Controller) Status() Status {
 		Peer:           pv,
 		LastTransition: c.transition,
 		Detail:         detail,
-		FenceError:     c.fenceErr,
 		Unseeded:       c.st.Unseeded,
 	}
 }

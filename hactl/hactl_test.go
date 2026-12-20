@@ -27,7 +27,6 @@ peer:
   transit: 198.51.100.11
   loopback: 198.51.100.111
   link: 192.0.2.111
-  vmid: 202
 `
 
 var t0 = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
@@ -161,10 +160,6 @@ func serve(t *testing.T, c Control, seen *[]string) {
 		*seen = append(*seen, "POST /maintenance "+map[bool]string{true: "on", false: "off"}[in.On])
 		_ = json.NewEncoder(w).Encode(ha.Status{Node: "a", Maintenance: in.On})
 	})
-	mux.HandleFunc("POST /fence-test", func(w http.ResponseWriter, r *http.Request) {
-		*seen = append(*seen, "POST /fence-test")
-		http.Error(w, "token revoked", http.StatusBadGateway)
-	})
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
@@ -193,10 +188,7 @@ func TestControlSocket(t *testing.T) {
 	if m, err := c.Maintenance(ctx, true); err != nil || !m.Maintenance {
 		t.Fatalf("maintenance: %+v %v", m, err)
 	}
-	if _, err := c.FenceTest(ctx); err == nil || errors.Is(err, ErrNoController) {
-		t.Fatalf("fence test must surface the controller's error: %v", err)
-	}
-	want := []string{"GET /status", "POST /switchover", "POST /maintenance on", "POST /fence-test"}
+	want := []string{"GET /status", "POST /switchover", "POST /maintenance on"}
 	if len(seen) != len(want) {
 		t.Fatalf("calls: %v", seen)
 	}

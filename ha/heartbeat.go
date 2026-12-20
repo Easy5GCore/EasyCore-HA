@@ -62,8 +62,6 @@ type Heartbeat struct {
 	// either node bumps the version, the higher version wins on both.
 	Maint    bool   `json:"maint"`
 	MaintVer uint64 `json:"maint_ver"`
-	// MACs are the sender's NIC MAC addresses, for the fencing test.
-	MACs []string `json:"macs,omitempty"`
 	// GTPCRestart are the sender's current GTP-C restart counters by NF
 	// (mme, sgwc, smf); an NF whose file is missing or unreadable is left
 	// out. A promotion moves its own counters away from these.

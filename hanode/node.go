@@ -60,9 +60,6 @@ type Node struct {
 	// Link is this node's address inside the encrypted pair link (WireGuard
 	// ha0): heartbeats, database replication, file sync. Not announced.
 	Link netip.Addr `yaml:"link"`
-	// VMID is this node's own Proxmox VM id (0: not recorded). The pairing
-	// gives it to the peer's fencing settings.
-	VMID int `yaml:"vmid,omitempty"`
 	// Peer is the other node of the pair.
 	Peer Peer `yaml:"peer"`
 }
@@ -75,8 +72,6 @@ type Peer struct {
 	Transit    netip.Addr `yaml:"transit"`
 	Loopback   netip.Addr `yaml:"loopback"`
 	Link       netip.Addr `yaml:"link"`
-	// VMID is the peer's Proxmox VM id, for status reads and fencing.
-	VMID int `yaml:"vmid"`
 	// WireGuardKey is the peer's WireGuard public key (base64): the pair
 	// link ha0 accepts only this key.
 	WireGuardKey string `yaml:"wireguard_public_key"`
@@ -123,12 +118,6 @@ func (n Node) Validate() error {
 	}
 	if n.Management == n.Peer.Management || n.Transit == n.Peer.Transit || n.Loopback == n.Peer.Loopback || n.Link == n.Peer.Link {
 		return errors.New("this node and its peer share an address")
-	}
-	if n.Peer.VMID < 0 || n.VMID < 0 {
-		return errors.New("vmid, peer.vmid: must not be negative")
-	}
-	if n.VMID != 0 && n.VMID == n.Peer.VMID {
-		return errors.New("vmid: this node and its peer are the same VM")
 	}
 	return nil
 }

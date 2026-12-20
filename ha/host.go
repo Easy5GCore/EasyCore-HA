@@ -7,11 +7,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -77,28 +75,6 @@ func parseChronyTracking(out string) (bool, error) {
 		return false, nil
 	}
 	return leap != "" && leap != "Not synchronised", nil
-}
-
-// LocalMACs lists the MAC addresses of this VM's NICs: interfaces backed by
-// a device (virtio, e1000, ...), so not loopback, bridges, VLANs, dummies or
-// WireGuard. Lower case, sorted.
-func LocalMACs() ([]string, error) {
-	ifs, err := net.Interfaces()
-	if err != nil {
-		return nil, err
-	}
-	var out []string
-	for _, i := range ifs {
-		if len(i.HardwareAddr) != 6 {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join("/sys/class/net", i.Name, "device")); err != nil {
-			continue
-		}
-		out = append(out, strings.ToLower(i.HardwareAddr.String()))
-	}
-	sort.Strings(out)
-	return out, nil
 }
 
 // LoadPairKey reads the pair key: 64 hex characters (or base64 of 32

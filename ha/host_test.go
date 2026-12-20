@@ -78,14 +78,14 @@ func TestBootIDAndSeq(t *testing.T) {
 
 func TestNewActions(t *testing.T) {
 	n, d := newFakeNetwork("x", nil), newFakeData()
-	if _, err := NewActions(nil, d, nil); err == nil {
+	if _, err := NewActions(nil, d); err == nil {
 		t.Error("no network accepted")
 	}
-	if _, err := NewActions(n, nil, nil); err == nil {
+	if _, err := NewActions(n, nil); err == nil {
 		t.Error("no data accepted")
 	}
-	a, err := NewActions(n, d, nil)
-	if err != nil || a.Fencer != nil || a.Network == nil || a.Data == nil {
+	a, err := NewActions(n, d)
+	if err != nil || a.Network == nil || a.Data == nil {
 		t.Errorf("%+v %v", a, err)
 	}
 }

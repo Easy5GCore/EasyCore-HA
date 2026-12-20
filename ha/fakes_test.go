@@ -288,74 +288,6 @@ func (l *callLog) all() []string {
 	return append([]string(nil), l.calls...)
 }
 
-type fakeFencer struct {
-	mu        sync.Mutex
-	state     string
-	lock      string
-	err       error
-	stopErr   error
-	afterStop string // the state after a stop (default "stopped")
-	reads     int
-	stops     int
-	onStop    func()
-	vmid      int
-	macs      []string
-}
-
-func newFakeFencer(state string) *fakeFencer { return &fakeFencer{state: state, vmid: 101} }
-
-func (f *fakeFencer) PeerState(context.Context) (string, string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.reads++
-	if f.err != nil {
-		return "", "", f.err
-	}
-	return f.state, f.lock, nil
-}
-
-func (f *fakeFencer) StopPeer(context.Context, time.Duration) error {
-	f.mu.Lock()
-	f.stops++
-	err := f.stopErr
-	hook := f.onStop
-	if err == nil {
-		f.state = "stopped"
-		if f.afterStop != "" {
-			f.state = f.afterStop
-		}
-		f.lock = ""
-	}
-	f.mu.Unlock()
-	if err == nil && hook != nil {
-		hook()
-	}
-	return err
-}
-
-func (f *fakeFencer) PeerVMID() int { return f.vmid }
-
-func (f *fakeFencer) PeerMACs(context.Context) ([]string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.err != nil {
-		return nil, f.err
-	}
-	return f.macs, nil
-}
-
-func (f *fakeFencer) set(fn func(f *fakeFencer)) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	fn(f)
-}
-
-func (f *fakeFencer) counts() (reads, stops int) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.reads, f.stops
-}
-
 // ------------------------------------------------------------- node ids
 
 var testKey = []byte("0123456789abcdef0123456789abcdef")
@@ -367,13 +299,13 @@ func testNodes() (a, b hanode.Node) {
 		ID: hanode.A, Hostname: "core-a",
 		Management: ip("192.0.2.1"), Transit: ip("198.51.100.1"), Loopback: ip("203.0.113.1"), Link: ip("198.51.100.129"),
 		Peer: hanode.Peer{ID: hanode.B, Hostname: "core-b", Management: ip("192.0.2.2"), Transit: ip("198.51.100.2"),
-			Loopback: ip("203.0.113.2"), Link: ip("198.51.100.130"), VMID: 101},
+			Loopback: ip("203.0.113.2"), Link: ip("198.51.100.130")},
 	}
 	b = hanode.Node{
 		ID: hanode.B, Hostname: "core-b",
 		Management: ip("192.0.2.2"), Transit: ip("198.51.100.2"), Loopback: ip("203.0.113.2"), Link: ip("198.51.100.130"),
 		Peer: hanode.Peer{ID: hanode.A, Hostname: "core-a", Management: ip("192.0.2.1"), Transit: ip("198.51.100.1"),
-			Loopback: ip("203.0.113.1"), Link: ip("198.51.100.129"), VMID: 100},
+			Loopback: ip("203.0.113.1"), Link: ip("198.51.100.129")},
 	}
 	return a, b
 }
@@ -395,7 +327,6 @@ type rig struct {
 	clk    *fakeClock
 	net    *fakeNetwork
 	data   *fakeData
-	fence  *fakeFencer
 	dir    string
 	cfg    Config
 	chrony bool
@@ -437,13 +368,13 @@ func newRig(t *testing.T, opts ...rigOpt) *rig {
 	dir := t.TempDir()
 	a, b := testNodes()
 	r := &rig{t: t, clk: newFakeClock(), net: newFakeNetwork("self", nil), data: newFakeData(),
-		fence: newFakeFencer("running"), dir: dir, chrony: true, peer: b, peerBoot: "peer-boot-1"}
+		dir: dir, chrony: true, peer: b, peerBoot: "peer-boot-1"}
 	if err := os.MkdirAll(filepath.Join(dir, "open5gs"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	cfg := Config{
 		Node: a, Key: testKey,
-		Actions:       Actions{Network: r.net, Data: r.data, Fencer: r.fence},
+		Actions:       Actions{Network: r.net, Data: r.data},
 		Log:           quietLog(),
 		StateFile:     filepath.Join(dir, "state.json"),
 		StatusFile:    filepath.Join(dir, "status.json"),
@@ -458,7 +389,6 @@ func newRig(t *testing.T, opts ...rigOpt) *rig {
 			defer r.cmu.Unlock()
 			return r.chrony, nil
 		},
-		LocalMACs:         func() ([]string, error) { return []string{"02:00:00:00:00:0a"}, nil },
 		RestartCounterDir: filepath.Join(dir, "open5gs"),
 	}
 	for _, o := range opts {
@@ -483,7 +413,7 @@ func (r *rig) setChrony(ok bool) {
 func (r *rig) peerHB(mod func(*Heartbeat)) Heartbeat {
 	r.peerSeq++
 	hb := Heartbeat{Node: r.peer.ID, Boot: r.peerBoot, Seq: r.peerSeq, Role: RoleStandby,
-		OSPF: OSPF{Full: true}, Health: Health{OK: true}, Chrony: true, MACs: []string{"02:00:00:00:00:0b"}}
+		OSPF: OSPF{Full: true}, Health: Health{OK: true}, Chrony: true}
 	if mod != nil {
 		mod(&hb)
 	}

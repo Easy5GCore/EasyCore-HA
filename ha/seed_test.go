@@ -13,7 +13,6 @@ func TestUnseededNeverPromotes(t *testing.T) {
 	if r.data.count("promote") != 0 {
 		t.Fatalf("an unseeded node promoted on a release: %v", r.data.Calls())
 	}
-	r.fence.set(func(f *fakeFencer) { f.state = "stopped" })
 	r.run(15*time.Second, nil)
 	if r.data.count("promote") != 0 || r.c.Role() == RoleActive {
 		t.Fatalf("an unseeded node took over a lost peer: role %s, %v", r.c.Role(), r.data.Calls())
