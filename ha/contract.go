@@ -222,7 +222,10 @@ type Status struct {
 	// Action is the action in progress (promotion, release, kill).
 	Action   *ActionStatus  `json:"action,omitempty"`
 	Watchdog WatchdogStatus `json:"watchdog"`
-	Alerts   []Alert        `json:"alerts,omitempty"`
+	// MaxStall is the longest time between two decision-loop ticks since
+	// the controller started, in seconds (a paused VM or a host stall).
+	MaxStall float64 `json:"max_stall_s"`
+	Alerts   []Alert `json:"alerts,omitempty"`
 }
 
 // RoutingStatus is the arbiter's view for the UI.

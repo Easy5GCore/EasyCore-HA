@@ -921,3 +921,20 @@ func TestEnforceDatabaseRoleEveryReconcile(t *testing.T) {
 		t.Fatalf("standby enforced %v", got)
 	}
 }
+
+// The longest time between two ticks is kept for the status (the T23
+// stall measurement); a tick late but under the gap threshold changes no
+// timer.
+func TestMaxStall(t *testing.T) {
+	r := standbyBehind(t)
+	r.tick()
+	r.clk.Advance(1500 * time.Millisecond)
+	r.tick()
+	if st := r.c.Status(); st.MaxStall < 1.5 || st.MaxStall > 1.7 {
+		t.Fatalf("max stall %.3f s", st.MaxStall)
+	}
+	r.tick()
+	if st := r.c.Status(); st.MaxStall < 1.5 {
+		t.Fatalf("max stall forgotten: %.3f s", st.MaxStall)
+	}
+}

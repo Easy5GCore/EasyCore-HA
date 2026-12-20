@@ -78,6 +78,7 @@ type Controller struct {
 	trigger                     string
 	confirmSince                time.Time
 	lastTick                    time.Time
+	maxStall                    time.Duration // longest time between two ticks since the start
 	gapAt                       time.Time
 	actionEndAt                 time.Time
 	attachSince                 time.Time
@@ -735,6 +736,7 @@ func (c *Controller) Status() Status {
 		NotEligible:    c.notEligible,
 		Trigger:        c.trigger,
 		Watchdog:       c.wd,
+		MaxStall:       c.maxStall.Seconds(),
 		Alerts:         c.alertListLocked(),
 	}
 	if !c.confirmSince.IsZero() {

@@ -63,12 +63,24 @@ func (c *Controller) step() {
 	}
 }
 
+// lateTick: a tick this late is logged (below the gap that restarts the
+// timers), for the stall measurement.
+const lateTick = 500 * time.Millisecond
+
 // observeGapLocked returns the time since the last tick, or 0 after a gap
 // (a paused VM, a clock jump): whatever happened meanwhile was not
 // observed, so the timers restart instead of counting it.
 func (c *Controller) observeGapLocked(now time.Time) time.Duration {
 	gap := now.Sub(c.lastTick)
+	if gap > c.maxStall {
+		// The longest time between two ticks since the start (plan T23:
+		// VM-side BFD needs it under 1 s for a week).
+		c.maxStall = gap
+	}
 	if gap <= c.cfg.Timers.Gap {
+		if gap > lateTick {
+			c.log.Info("controller loop late", "gap", gap.Round(time.Millisecond).String())
+		}
 		return max(gap, 0)
 	}
 	c.log.Warn("controller stalled (paused VM or clock jump): restarting the timers", "gap", gap.Round(time.Millisecond).String())
