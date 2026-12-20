@@ -167,12 +167,3 @@ func has(log []string, want string) bool {
 	}
 	return false
 }
-
-func idx(log []string, prefix string) int {
-	for i, l := range log {
-		if strings.HasPrefix(l, prefix) {
-			return i
-		}
-	}
-	return -1
-}
