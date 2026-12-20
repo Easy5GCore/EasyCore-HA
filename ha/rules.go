@@ -13,10 +13,11 @@ import (
 // A STANDBY promotes when E (eligible), X (exclusive: no routed holder but
 // itself) and one trigger have held together, without a break, for
 // Confirm:
-//   - Gone: the peer released; or it was last seen holding and is lost on
-//     both heartbeat paths, or (last heard ACTIVE) has not been a routed
-//     holder in this node's walk for PeerDetached, counted while this node
-//     is attached.
+//   - Gone: the peer released; or it lost the service without a release
+//     and holds nothing (LostHold: it rebooted, or was killed); or it was
+//     last seen holding and is lost on both heartbeat paths, or (last heard
+//     ACTIVE) has not been a routed holder in this node's walk for
+//     PeerDetached, counted while this node is attached.
 //   - Idle: nobody holds, and the peer is heard idle and this node ranks
 //     first for Liveness, or the peer has been unheard (since the start,
 //     or since it was last heard not holding) for the node's StartupGrace
@@ -266,8 +267,9 @@ func (c *Controller) eligibleLocked(now time.Time) (bool, string) {
 	return true, ""
 }
 
-// ranksFirstLocked: Idle's ranking (data term, data position, node a). The
-// peer ranks first only if it reports itself eligible.
+// ranksFirstLocked: Idle's ranking (data term, then a node that lost the
+// service without a release ranks second, data position, node a). The peer
+// ranks first only if it reports itself eligible.
 func (c *Controller) ranksFirstLocked() bool {
 	hb := c.peer.hb
 	if !hb.Eligible {
@@ -276,10 +278,22 @@ func (c *Controller) ranksFirstLocked() bool {
 	if c.st.DataTerm != hb.DataTerm {
 		return c.st.DataTerm > hb.DataTerm
 	}
+	// A node back from a reboot (or a kill) while it held the service must
+	// not take it back on the tie-break: the peer takes over (it has the
+	// Gone trigger), and the returning node follows it.
+	if mine := c.lostHoldLocked(); mine != hb.LostHold {
+		return hb.LostHold
+	}
 	if p := comparePosition(c.data.pos, hb.Position); p != 0 {
 		return p > 0
 	}
 	return !c.isB
+}
+
+// lostHoldLocked: this node held the service last (no peer heard ACTIVE
+// since) and lost it without a release, and holds nothing now.
+func (c *Controller) lostHoldLocked() bool {
+	return !holding(c.role) && c.st.LastActive && c.st.ReleasedAt == 0 && !c.released
 }
 
 func (c *Controller) grace() time.Duration {
@@ -297,6 +311,9 @@ func (c *Controller) triggerLocked(now time.Time) (string, bool) {
 	hb := c.peer.hb
 	if alive && !bad && hb.Released && !holding(hb.Role) {
 		return "gone: the peer released the service", true
+	}
+	if alive && !bad && hb.LostHold && !holding(hb.Role) {
+		return "gone: the peer lost the service without a release (it rebooted or was killed)", false
 	}
 	if c.peer.holding {
 		switch {

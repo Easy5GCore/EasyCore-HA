@@ -55,6 +55,10 @@ type Heartbeat struct {
 	// Released: this node gave the service up and holds nothing
 	// (addresses, services, a writable database); the peer may promote.
 	Released bool `json:"released"`
+	// LostHold: this node held the service last and lost it without a
+	// release (a reboot or a kill); it holds nothing now. The peer takes
+	// over on Gone, and this node ranks second on Idle.
+	LostHold bool `json:"lost_hold,omitempty"`
 	// HealthDemoted: this node demoted itself for health within FlapHold.
 	HealthDemoted bool `json:"health_demoted,omitempty"`
 	// Identity is the sender's identity hash (identity.go).

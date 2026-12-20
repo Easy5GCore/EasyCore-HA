@@ -625,7 +625,7 @@ func (c *Controller) heartbeat() Heartbeat {
 		Node: c.cfg.Node.ID, Boot: c.cfg.BootID, Seq: c.cfg.Seq(),
 		Role: c.role, Term: c.st.Term, DataTerm: c.st.DataTerm, ServedTerm: c.st.ServedTerm,
 		Attached: c.attachedNow, Eligible: c.eligible, CaughtUp: c.data.caughtUp,
-		Health: c.hd.h, Position: c.data.pos, Released: c.released,
+		Health: c.hd.h, Position: c.data.pos, Released: c.released, LostHold: c.lostHoldLocked(),
 		HealthDemoted: !c.st.HealthDemotion.IsZero() && now.Sub(c.st.HealthDemotion) < c.cfg.Timers.FlapHold,
 		Identity:      c.ident,
 		NeedReseed:    c.st.NeedReseed, Reseeded: c.st.PeerReseeded, Unseeded: c.st.Unseeded,

@@ -938,3 +938,51 @@ func TestMaxStall(t *testing.T) {
 		t.Fatalf("max stall forgotten: %.3f s", st.MaxStall)
 	}
 }
+
+// T2 on the throwaway pair: the active rebooted and its controller was heard
+// again (STANDBY) before its stale router-LSA was flushed, so Gone (lost)
+// lapsed; the rebooted node a then won Idle's tie-break and took the service
+// back. The peer lost the service without a release: Gone, so node b
+// promotes once X holds (the stale stubs gone), after Confirm.
+func TestGonePeerLostHold(t *testing.T) {
+	r := standbyBehind(t, asNodeB())
+	back := func(h *Heartbeat) { h.Term, h.DataTerm, h.ServedTerm, h.LostHold = 1, 1, 1, true }
+	// Its stale LSA still carries the stubs: not exclusive.
+	r.run(20*time.Second, r.beats(back))
+	r.wantRole(RoleStandby)
+	r.peerW(func(n *wnode) { n.cost = 0 })
+	start := r.clk.Now()
+	if !r.until(12*time.Second, r.beats(back), isActive(r)) {
+		r.wantRole(RoleActive)
+	}
+	if el := r.clk.Now().Sub(start); el < 6*time.Second {
+		t.Fatalf("promoted %s after X held, before Confirm", el)
+	}
+}
+
+// Idle: a node that lost the service without a release (persisted
+// LastActive, no release) ranks second to an eligible peer, whatever the
+// node; with both or neither, the old order holds.
+func TestIdleRankingLostHold(t *testing.T) {
+	st := persisted{Term: 1, PeerTerm: 1, ServedTerm: 1, DataTerm: 1, LastActive: true}
+	a := newRig(t, withState(st))
+	idle := func(h *Heartbeat) { h.Term, h.DataTerm, h.ServedTerm = 1, 1, 1 }
+	a.run(40*time.Second, a.beats(idle))
+	a.wantRole(RoleStandby)
+	if !a.c.Status().Eligible {
+		t.Fatalf("not eligible: %s", a.c.Status().NotEligible)
+	}
+	if hb := a.c.heartbeat(); !hb.LostHold {
+		t.Fatal("the heartbeat does not carry lost_hold")
+	}
+	// Its peer, node b, takes over.
+	b := newRig(t, asNodeB(), withState(persisted{Term: 1, PeerTerm: 1, ServedTerm: 1, DataTerm: 1}))
+	if !b.until(22*time.Second, b.beats(func(h *Heartbeat) { idle(h); h.LostHold = true }), isActive(b)) {
+		b.wantRole(RoleActive)
+	}
+	// Both lost it: node a still ranks first.
+	a2 := newRig(t, withState(st))
+	if !a2.until(22*time.Second, a2.beats(func(h *Heartbeat) { idle(h); h.LostHold = true }), isActive(a2)) {
+		a2.wantRole(RoleActive)
+	}
+}
