@@ -463,6 +463,11 @@ func TestArchive(t *testing.T) {
 	if strings.Join(r.host.log, "|") != strings.Join(steps, "|") {
 		t.Fatalf("steps:\n%q\nwant\n%q", r.host.log, steps)
 	}
+	// The replica stops, so the active node's re-seed rebuilds MariaDB too
+	// (it leaves a running replica alone).
+	if got := strings.Join(r.local.log, "|"); !strings.Contains(got, "STOP REPLICA|RESET REPLICA ALL") {
+		t.Errorf("the archive left MariaDB replicating: %q", r.local.log)
+	}
 	// Not with the only good copy at stake.
 	r2 := newRig(t, hanode.B)
 	peerPrimary = false
@@ -475,8 +480,8 @@ func TestArchive(t *testing.T) {
 	peerPrimary = true
 	r3.mongo.handle = r.mongo.handle
 	r3.host.toFileErr = errors.New("disk full")
-	if _, err := r3.db.Archive(ctx, "x"); err == nil || has(r3.host.log, "systemctl stop mongod.service") {
-		t.Fatalf("a failed dump went on: %v %q", err, r3.host.log)
+	if _, err := r3.db.Archive(ctx, "x"); err == nil || has(r3.host.log, "systemctl stop mongod.service") || has(r3.local.log, "STOP REPLICA") {
+		t.Fatalf("a failed dump went on: %v %q %q", err, r3.host.log, r3.local.log)
 	}
 }
 

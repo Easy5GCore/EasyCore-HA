@@ -49,6 +49,16 @@ func (db *DB) Archive(ctx context.Context, reason string) (string, error) {
 	if err := h.ToFile(ctx, dump, filepath.Join(dir, "mariadb.sql")); err != nil {
 		return "", fmt.Errorf("mariadb dump: %w", err)
 	}
+	// The active node's re-seed rebuilds MariaDB only once this node no
+	// longer replicates from it (mariaReseed leaves a running replica
+	// alone). On the lab pair a re-seed from the web UI of a healthy
+	// standby rebuilt MongoDB only, and the standby's MariaDB kept its own
+	// GTID state. The replica stops here, so every re-seed rebuilds both
+	// databases from a dump that carries the pair's GTID history. While
+	// its request is pending, the standby does not follow.
+	if err := db.d.Local.Exec(ctx, "STOP REPLICA", "RESET REPLICA ALL"); err != nil {
+		return "", fmt.Errorf("mariadb: stop replicating before the re-seed: %w", err)
+	}
 	if err := db.archiveMongo(ctx, filepath.Join(dir, "mongodb")); err != nil {
 		return "", fmt.Errorf("mongodb: %w", err)
 	}
