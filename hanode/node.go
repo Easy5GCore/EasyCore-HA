@@ -94,6 +94,23 @@ type Peer struct {
 	WireGuardKey string `yaml:"wireguard_public_key"`
 }
 
+// Own is the address this node uses where the pair's replicated data (the
+// network model, the core plan: saved on whichever node planned them) holds
+// a: the peer's management, transit and loopback addresses become this
+// node's own; any other address is returned as it is. Both nodes apply it,
+// so either node's addresses may be the ones stored.
+func (n Node) Own(a netip.Addr) netip.Addr {
+	switch a {
+	case n.Peer.Management:
+		return n.Management
+	case n.Peer.Transit:
+		return n.Transit
+	case n.Peer.Loopback:
+		return n.Loopback
+	}
+	return a
+}
+
 // ErrNotPaired means the host has no node identity: a single node.
 var ErrNotPaired = errors.New("not part of an HA pair")
 

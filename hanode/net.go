@@ -73,6 +73,9 @@ func WriteApplied(path string, a Applied) error {
 var (
 	addressLine = regexp.MustCompile(`(?m)^Address=(\S+)\s*$`)
 	routerIDRe  = regexp.MustCompile(`(?m)^\s*(?:bgp|ospf|ospf6) router-id (\S+)\s*$`)
+	// sourceRe: the local addresses FRR sends from (a BGP session's
+	// update source, the set src of the imported routes).
+	sourceRe = regexp.MustCompile(`(?m)^\s*(?:neighbor \S+ update-source|set src) (\S+)\s*$`)
 )
 
 // isDummyFile reports whether a .network file is that of a dummy interface
@@ -116,11 +119,23 @@ func (n Node) CheckNetFile(name, content string) error {
 }
 
 // CheckFRR refuses an FRR configuration whose router ID is not this node's
-// transit address.
+// transit address, or that sends from an address of the peer (a BGP update
+// source or the set src of the imported routes on the peer's management,
+// transit, loopback or link address).
 func (n Node) CheckFRR(conf string) error {
 	for _, m := range routerIDRe.FindAllStringSubmatch(conf, -1) {
 		if m[1] != n.Transit.String() {
 			return fmt.Errorf("router id %s is not this node's (%s): on an HA pair every node keeps its own", m[1], n.Transit)
+		}
+	}
+	for _, m := range sourceRe.FindAllStringSubmatch(conf, -1) {
+		a, err := netip.ParseAddr(m[1])
+		if err != nil {
+			continue // an interface name
+		}
+		switch a {
+		case n.Peer.Management, n.Peer.Transit, n.Peer.Loopback, n.Peer.Link:
+			return fmt.Errorf("source address %s belongs to the peer node, not to this one (%s): on an HA pair every node sends from its own", a, n.ID)
 		}
 	}
 	return nil

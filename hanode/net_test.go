@@ -47,6 +47,36 @@ func TestCheckFRR(t *testing.T) {
 	if err := n.CheckFRR("router bgp 1\n bgp router-id 10.9.9.9\n"); err == nil {
 		t.Fatal("a router ID that is not the node's was accepted")
 	}
+	// Sources: never one of the peer's addresses.
+	own := ok + "router bgp 65030\n neighbor 203.0.113.100 update-source 203.0.113.30\n neighbor 203.0.113.101 update-source ens19\nexit\n" +
+		"route-map EASYOPEN5GS-IN permit 10\n set src 203.0.113.30\nexit\n"
+	if err := n.CheckFRR(own); err != nil {
+		t.Fatalf("this node's sources (or an interface name) were refused: %v", err)
+	}
+	for _, bad := range []string{
+		strings.Replace(own, "update-source 203.0.113.30", "update-source 203.0.113.47", 1), // the peer's loopback
+		strings.Replace(own, "update-source 203.0.113.30", "update-source 198.51.100.229", 1),
+		strings.Replace(own, " set src 203.0.113.30", " set src 203.0.113.47", 1),
+		strings.Replace(own, " set src 203.0.113.30", " set src 203.0.113.48", 1), // the peer's link
+	} {
+		if err := n.CheckFRR(bad); err == nil || !strings.Contains(err.Error(), "belongs to the peer") {
+			t.Errorf("a source of the peer was accepted (%v):\n%s", err, bad)
+		}
+	}
+}
+
+func TestOwn(t *testing.T) {
+	n := testNode()
+	a := netip.MustParseAddr
+	for in, want := range map[string]string{
+		"192.0.2.229": "192.0.2.231", "198.51.100.229": "198.51.100.231", "203.0.113.47": "203.0.113.30", // the peer's
+		"192.0.2.231": "192.0.2.231", "198.51.100.231": "198.51.100.231", "203.0.113.30": "203.0.113.30", // its own
+		"203.0.113.48": "203.0.113.48", "192.0.2.32": "192.0.2.32", // the peer's link, a service address
+	} {
+		if got := n.Own(a(in)); got != a(want) {
+			t.Errorf("Own(%s) = %s, want %s", in, got, want)
+		}
+	}
 }
 
 func TestScrubFloating(t *testing.T) {
