@@ -106,6 +106,18 @@ func TestRole(t *testing.T) {
 	if !r.Paired || r.Node != "a" || r.Role != "standby" || r.Term != 7 || r.PeerManagement != "192.0.2.11" {
 		t.Fatalf("fresh: %+v", r)
 	}
+	// The answer to a node that leaves the pair: the peer's key, and how
+	// long since the controller heard it (on the newer path).
+	st := &ha.Status{Node: "a", Role: ha.RoleActive, Term: 7, Updated: t0,
+		Peer: ha.PeerView{Lost: true, SeenLink: t0.Add(-40 * time.Second), SeenMgmt: t0.Add(-25 * time.Second)}}
+	r = fixture(t, true, st).Role()
+	if !r.PeerLost || r.PeerSilentSeconds == nil || *r.PeerSilentSeconds != 25 {
+		t.Fatalf("peer lost: %+v", r)
+	}
+	st.Peer = ha.PeerView{}
+	if r = fixture(t, true, st).Role(); r.PeerLost || r.PeerSilentSeconds != nil {
+		t.Fatalf("never heard: %+v", r)
+	}
 	// A missing or stale status reads "unknown": the peer link still shows.
 	for _, st := range []*ha.Status{nil, {Node: "a", Role: ha.RoleActive, Term: 7, Updated: t0.Add(-time.Minute)}} {
 		r := fixture(t, true, st).Role()

@@ -112,6 +112,15 @@ type Role struct {
 	Term   uint64
 	// PeerManagement is the other node's management address.
 	PeerManagement string
+	// PeerWireGuardKey is the WireGuard public key this node accepts from
+	// its peer (node.yaml): a node that left the pair compares it with its
+	// own to learn whether the other node replaced it.
+	PeerWireGuardKey string
+	// PeerLost: the controller hears the peer on neither path (fresh status
+	// only). PeerSilentSeconds is how long since it last heard it on either
+	// path; nil when it never did since it started, or the status is stale.
+	PeerLost          bool
+	PeerSilentSeconds *int64
 }
 
 // Role reports this node's role for the public role endpoint and the web
@@ -124,11 +133,21 @@ func (c Control) Role() Role {
 	r := Role{Paired: true, Node: string(n.ID), Role: "unknown"}
 	if err == nil {
 		r.PeerManagement = n.Peer.Management.String()
+		r.PeerWireGuardKey = n.Peer.WireGuardKey
 	}
 	if st, fresh, _ := c.ReadStatus(); fresh {
 		r.Role, r.Term = string(st.Role), st.Term
 		if st.Node != "" {
 			r.Node = st.Node
+		}
+		r.PeerLost = st.Peer.Lost
+		last := st.Peer.SeenLink
+		if st.Peer.SeenMgmt.After(last) {
+			last = st.Peer.SeenMgmt
+		}
+		if !last.IsZero() {
+			sec := int64(max(c.now().Sub(last), 0) / time.Second)
+			r.PeerSilentSeconds = &sec
 		}
 	}
 	return r
