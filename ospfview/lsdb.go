@@ -1,13 +1,16 @@
-package hanet
+// Package ospfview parses the OSPF link-state database as FRR prints it into
+// the ha package's LSDB, for the controller's walk.
+package ospfview
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"sort"
 	"strings"
 
-	"github.com/Easy5GCore/EasyOpen5GS/internal/ha"
+	"github.com/Easy5GCore/EasyCore-HA/ha"
 )
 
 // The link-state database as FRR's vtysh prints it (`show ip ospf database
@@ -294,4 +297,17 @@ func ParseTransitDR(s string, transit netip.Addr) (netip.Addr, error) {
 		}
 	}
 	return netip.Addr{}, nil
+}
+
+// decodeVtysh decodes vtysh's JSON; an empty answer (ospfd without any
+// neighbor or LSA prints "{}" or nothing) is an empty document.
+func decodeVtysh(s string, v any) error {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	if err := json.Unmarshal([]byte(s), v); err != nil {
+		return errors.New("vtysh: unreadable JSON: " + err.Error())
+	}
+	return nil
 }

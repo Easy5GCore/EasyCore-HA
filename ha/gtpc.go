@@ -39,7 +39,7 @@ func DefaultRestartCounterFiles() map[string]string {
 	}
 }
 
-// nextRestartCounter is the value a promotion writes (plan 5.7, D18):
+// nextRestartCounter is the value a promotion writes:
 // max(own, the peer's last reported value, persisted across restarts) +
 // step, modulo 256; ok=false (leave the file alone) when neither is known.
 func nextRestartCounter(peer, own *uint8) (uint8, bool) {

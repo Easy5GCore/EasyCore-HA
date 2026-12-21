@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/Easy5GCore/EasyOpen5GS/internal/hanode"
+	"github.com/Easy5GCore/EasyCore-HA/hanode"
 )
 
 // Heartbeat wire format (UDP, port HeartbeatPort, one datagram per heartbeat):

@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// Alerts (plan 3.3, 7.2) are published in the status file (and logged when
+// Alerts are published in the status file (and logged when
 // they start): standing alerts hold while their condition does; event
 // alerts hold for a while after the event.
 

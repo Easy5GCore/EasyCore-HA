@@ -90,7 +90,7 @@ func (c *Controller) setMaintenanceLocked(on bool, now time.Time) {
 	c.kickSend()
 }
 
-// runForceLocked runs a forced command (plan 3.3): promote --force
+// runForceLocked runs a forced command: promote --force
 // overrides E only (warns on an old data term), --override-routing also X;
 // release --force releases when the peer can take over, else kills.
 func (c *Controller) runForceLocked(f *forceRequest) {

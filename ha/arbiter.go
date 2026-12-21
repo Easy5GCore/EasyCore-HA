@@ -5,7 +5,7 @@ import (
 	"slices"
 )
 
-// The arbiter (plan 3.1): the routers' own view, recomputed in each node.
+// The arbiter: the routers' own view, recomputed in each node.
 //
 // Every floating /32 is a stub link in its holder's router-LSA. The upstream
 // router forwards to it only if its shortest-path-first run reaches the
@@ -21,7 +21,7 @@ import (
 // MaxAge is the age at which an LSA is being flushed: it is ignored.
 const MaxAge = 3600
 
-// Floating-address OSPF costs (plan 3.3). The active node's floating stubs
+// Floating-address OSPF costs. The active node's floating stubs
 // carry CostBase - term, so a newer active always has the lower cost and the
 // routers never spread a /32 over holders of different terms. A node that is
 // not active renders CostStandby: a leaked stub never outranks an active.
@@ -120,7 +120,7 @@ type Assessment struct {
 	// or not.
 	Peer *Holder
 	// PeerHolds: the peer is routed and its router-LSA carries floating
-	// stubs. Only the peer is a holder (plan 3.2).
+	// stubs. Only the peer is a holder.
 	PeerHolds bool
 	// Foreign are reached routers other than this node and the peer whose
 	// router-LSA carries one of the pair's floating /32s. They block

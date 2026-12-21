@@ -11,7 +11,7 @@ import (
 	"github.com/coreos/go-systemd/v22/daemon"
 )
 
-// The supervisor (plan 3.5): one goroutine feeds both watchdogs, the
+// The supervisor: one goroutine feeds both watchdogs, the
 // systemd unit watchdog (Type=notify, WatchdogSec=10s) and the softdog
 // (/dev/watchdog, soft_margin=45 nowayout=0), only while
 //

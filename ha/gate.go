@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 )
 
-// The gate (plan 3.5, critic V7). Every side effect of a controller job
+// The gate. Every side effect of a controller job
 // (guard, addresses and drop-ins, the target and units, frr.conf and its
 // cost, database role changes) is made by code that calls Permit(ctx) just
 // before it. The controller gives each job a token in its context; when it

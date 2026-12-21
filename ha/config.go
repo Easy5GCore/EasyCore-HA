@@ -8,7 +8,7 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/Easy5GCore/EasyOpen5GS/internal/hanode"
+	"github.com/Easy5GCore/EasyCore-HA/hanode"
 )
 
 // Node-local files. The pair key is a node-local copy (root only), so the
@@ -34,7 +34,7 @@ const (
 	ControlSocket = hanode.RunDir + "/control.sock"
 )
 
-// Timers are the controller's time limits (plan 3.4). Zero fields take the
+// Timers are the controller's time limits. Zero fields take the
 // defaults.
 type Timers struct {
 	// Heartbeat is the interval between heartbeats on each path.

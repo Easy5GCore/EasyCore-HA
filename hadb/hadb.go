@@ -20,9 +20,8 @@ import (
 	"net"
 	"time"
 
-	"github.com/Easy5GCore/EasyOpen5GS/internal/ha"
-	"github.com/Easy5GCore/EasyOpen5GS/internal/hanode"
-	"github.com/Easy5GCore/EasyOpen5GS/internal/secretstore"
+	"github.com/Easy5GCore/EasyCore-HA/ha"
+	"github.com/Easy5GCore/EasyCore-HA/hanode"
 )
 
 // Fixed names and ports.
@@ -106,8 +105,8 @@ type Host interface {
 	List(dir string) ([]string, error)
 }
 
-// SecretStore is the product's encrypted secret store (secretstore.Store
-// satisfies it). It is optional: the node-local files are what replication
+// SecretStore is the product's encrypted secret store, passed in by the
+// consumer (EasyOpen5GS's secretstore.Store satisfies it). It is optional: the node-local files are what replication
 // reads.
 type SecretStore interface {
 	Put(ctx context.Context, name, value, description string) (bool, error)
@@ -142,10 +141,7 @@ type DB struct {
 	log  *slog.Logger
 }
 
-var (
-	_ ha.Data     = (*DB)(nil)
-	_ SecretStore = (*secretstore.Store)(nil)
-)
+var _ ha.Data = (*DB)(nil)
 
 // Waits are poll counts at one second each (the fake sleep makes them free).
 const (

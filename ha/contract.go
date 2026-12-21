@@ -4,7 +4,7 @@
 // replicated data with its services stopped and no service addresses.
 //
 // There is no fencing: nothing in the pair reaches a hypervisor. Split brain
-// is prevented inside each VM (plan 3): a node promotes only when the
+// is prevented inside each VM: a node promotes only when the
 // routers' own view, recomputed from the OSPF link-state database, shows no
 // other routed holder of the floating addresses (arbiter.go); an active node
 // that is outranked, isolated or unhealthy gives the service up by itself,
@@ -39,7 +39,7 @@ const (
 // holding: the role holds (or is taking or giving up) the service.
 func holding(r Role) bool { return r == RoleActive || r == RolePromoting || r == RoleDemoting }
 
-// Mode is how a node gives the service up (plan 3.5).
+// Mode is how a node gives the service up.
 type Mode string
 
 // Demotion modes.
@@ -216,7 +216,7 @@ type Status struct {
 	// ReseedAsk the operator's ask the active node carries to its peer.
 	NeedReseed uint64 `json:"need_reseed,omitempty"`
 	ReseedAsk  uint64 `json:"reseed_ask,omitempty"`
-	// Eligible is E (plan 3.3) for a node that is not active, with why not.
+	// Eligible is E for a node that is not active, with why not.
 	Eligible    bool   `json:"eligible"`
 	NotEligible string `json:"not_eligible,omitempty"`
 	// Trigger is the promotion trigger that holds now ("", "gone", "idle")

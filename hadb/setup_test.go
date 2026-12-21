@@ -7,7 +7,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
-	"github.com/Easy5GCore/EasyOpen5GS/internal/hanode"
+	"github.com/Easy5GCore/EasyCore-HA/hanode"
 )
 
 func TestRenderMariaDBDropIn(t *testing.T) {

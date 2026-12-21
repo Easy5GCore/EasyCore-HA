@@ -1,0 +1,46 @@
+# EasyCore-HA
+
+The shared high-availability controller of the Easy5GCore appliances. A pair is two VMs, one active and one standby.
+The active node holds the product's floating service addresses and runs its services. The standby holds the same
+configuration and replicated data with its services stopped.
+
+This is a Go library. A product (EasyOpen5GS today, EasyIMS and the ePDG next) links it into its agent and supplies the
+parts that are specific to it: the network and service handling, and the pairing user experience. The controller, its
+rules, the database replication and the control CLI are the same everywhere.
+
+There is no fencing and nothing reaches a hypervisor. Split brain is prevented inside each VM: a node promotes only when
+the OSPF link-state database, as the routers see it, shows no other routed holder of the floating addresses, and an
+active node that is outranked, isolated or unhealthy gives the service up by itself.
+
+```
+go get github.com/Easy5GCore/EasyCore-HA@v0.1.0
+```
+
+## Packages
+
+| Package | What it holds |
+| --- | --- |
+| `ha` | The controller: decision rules, heartbeat, term and state, the control socket, the supervisor that feeds the watchdogs, the egress guard contract, alerts and the OSPF walk (`Assess`). |
+| `hanode` | A node's own identity (`node.yaml`: role letter a or b, link addresses) and the link address helpers. Never read from the replicated database. |
+| `hactl` | The client side of the control socket: status, switchover, forced promote or release, maintenance, redeploy requests. |
+| `hadb` | The database role manager that implements `ha.Data`: MariaDB with GTIDs, MongoDB replica set `rs0`, the re-seed and the archive of a node's data before a re-seed replaces it. |
+| `ospfview` | Parses FRR's `show ip ospf database router json` and `network json` into the `ha.LSDB` the walk reads. |
+| `filesync` | Copies an allowlisted set of files from the active to the standby over the pair link every 30 s. For a product without a database, it is the `Follow` pass. |
+
+What stays in each product: the code that implements `ha.Network` (addresses, FRR, units, the guard rules), the pairing
+commands and the API and UI. See [docs/integration.md](docs/integration.md).
+
+## Guides
+
+- [Integrating the module](docs/integration.md)
+- [How the controller decides](docs/controller-rules.md)
+- [File sync](docs/filesync.md)
+
+## Development
+
+```
+go vet ./...
+go test ./...
+```
+
+The tests use fakes for the network, the databases and the clock; nothing needs root or a real database.

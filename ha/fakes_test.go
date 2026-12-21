@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Easy5GCore/EasyOpen5GS/internal/hanode"
+	"github.com/Easy5GCore/EasyCore-HA/hanode"
 )
 
 // ------------------------------------------------------------------ clocks

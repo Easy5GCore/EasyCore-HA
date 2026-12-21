@@ -150,7 +150,7 @@ func (c *Controller) cancelJobs() {
 // ------------------------------------------------------------- the loop side
 
 // collectLocked handles finished jobs and zombies, and enforces the action
-// deadlines (plan 3.5): a promotion or release past its deadline is
+// deadlines: a promotion or release past its deadline is
 // abandoned for a kill and ends FAULT; a kill past its deadline reboots the
 // node (sysrq); an abandoned job that has not returned by the kill deadline
 // makes the controller exit for a fail-closed restart.

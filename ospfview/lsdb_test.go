@@ -1,10 +1,12 @@
-package hanet
+package ospfview
 
 import (
 	"net/netip"
+	"os"
+	"strconv"
 	"testing"
 
-	"github.com/Easy5GCore/EasyOpen5GS/internal/ha"
+	"github.com/Easy5GCore/EasyCore-HA/ha"
 )
 
 // The network-LSA sample is synthetic (FRR's layout, documentation
@@ -86,4 +88,22 @@ func TestParseTransitDR(t *testing.T) {
 	if dr, _ := ParseTransitDR(js, netip.MustParseAddr("203.0.113.47")); dr.IsValid() {
 		t.Fatalf("no DR: %s", dr)
 	}
+}
+
+// sample reads a fixture from testdata.
+func sample(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile("testdata/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func floatingSample() map[netip.Addr]bool {
+	out := map[netip.Addr]bool{}
+	for i := 30; i <= 46; i++ {
+		out[netip.MustParseAddr("192.0.2."+strconv.Itoa(i))] = true
+	}
+	return out
 }

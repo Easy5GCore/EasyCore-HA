@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// The rules (plan 3.3).
+// The rules.
 //
 // A STANDBY promotes when E (eligible), X (exclusive: no routed holder but
 // itself) and one trigger have held together, without a break, for

@@ -59,7 +59,7 @@ type persisted struct {
 	// seeded its databases yet. It never promotes.
 	Unseeded bool `json:"unseeded,omitempty"`
 	// PeerRestart are the peer's last reported GTP-C restart counters by
-	// NF, kept across restarts (plan 5.7).
+	// NF, kept across restarts.
 	PeerRestart map[string]uint8 `json:"peer_restart,omitempty"`
 	// Boots is the softdog's boot record (the reboot-loop guard).
 	Boots []bootRecord `json:"boots,omitempty"`

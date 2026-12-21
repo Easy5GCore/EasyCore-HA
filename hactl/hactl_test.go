@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Easy5GCore/EasyOpen5GS/internal/ha"
+	"github.com/Easy5GCore/EasyCore-HA/ha"
 )
 
 const nodeYAML = `id: a
