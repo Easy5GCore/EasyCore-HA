@@ -676,3 +676,31 @@ func TestMongoPromoteForcedInitiatesStandalone(t *testing.T) {
 		}
 	}
 }
+
+// A released set (this node alone at 127.0.0.1) gets its pair-link host
+// back when the node pairs again, or the new peer could not reach it.
+func TestMongoPromoteReclaimsReleasedSet(t *testing.T) {
+	for _, forced := range []bool{true, false} {
+		r := newRig(t, hanode.A)
+		cur := cfgReply(12, member(0, local, 1))
+		r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+			switch name {
+			case "hello":
+				return bson.M{"isWritablePrimary": true}, nil
+			case "replSetGetConfig":
+				return cur, nil
+			case "replSetReconfig":
+				cur = bson.M{"config": cmd[0].Value}
+				return bson.M{"ok": 1}, nil
+			}
+			return nil, errors.New("unexpected " + name)
+		}
+		if err := r.db.mongoPromote(ctx, forced); err != nil {
+			t.Fatal(err)
+		}
+		c, cfg := lastReconfig(t, r.mongo)
+		if ms := asList(cfg["members"]); isForce(c) || len(ms) != 1 || ms[0]["host"] != hostA || asInt(ms[0]["votes"]) != 1 {
+			t.Errorf("forced=%t: reconfig %v force=%t", forced, cfg, isForce(c))
+		}
+	}
+}

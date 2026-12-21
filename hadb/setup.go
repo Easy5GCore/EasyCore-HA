@@ -164,6 +164,9 @@ func (db *DB) Release(ctx context.Context) error {
 	if _, err := h.WriteFile(MariaDBDropInPath, []byte(db.RenderMariaDBReleased()), 0o644); err != nil {
 		return err
 	}
+	if err := db.releaseMongo(ctx); err != nil {
+		return fmt.Errorf("mongodb: %w", err)
+	}
 	// The units' link wait is set aside as *.old (systemd reads *.conf
 	// only; a new pairing writes it again), never deleted.
 	reload := false

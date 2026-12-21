@@ -252,6 +252,9 @@ func (db *DB) mongoPromote(ctx context.Context, forced bool) error {
 	if err != nil {
 		return fmt.Errorf("this node is no member of a replica set: %w", err)
 	}
+	if cfg, err = db.reclaimReleased(ctx, cfg, asBool(h["isWritablePrimary"])); err != nil {
+		return err
+	}
 	if asBool(h["isWritablePrimary"]) {
 		pm, _ := memberByHost(cfg, peer)
 		if pm == nil || (asInt(pm["votes"]) == 0 && asInt(pm["priority"]) == 0) {
@@ -328,6 +331,55 @@ func (db *DB) mongoPromote(ctx context.Context, forced bool) error {
 	ms[pi] = voter(pm, false)
 	setMembers(cfg, ms)
 	return db.reconfig(ctx, localMongo(), cfg, false)
+}
+
+// releaseMongo makes the set this node alone at 127.0.0.1 (dissolve and
+// leave). Its config named the pair link's addresses, which go with the
+// pair: a client that discovers the set (the API's subscriber store, the
+// NFs' default db_uri) found no reachable member, and a node left as a
+// secondary had no primary at all. A set never initiated stays as it is.
+func (db *DB) releaseMongo(ctx context.Context) error {
+	cfg, err := db.getConfig(ctx, localMongo())
+	if cmdCode(err) == codeNotYetInitialized {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the replica set (is mongod running? run this again once it is): %w", err)
+	}
+	ms := asList(cfg["members"])
+	if len(ms) == 1 && asStr(ms[0]["host"]) == localMongo() {
+		return db.waitWritable(ctx, localMongo())
+	}
+	me, _ := memberByHost(cfg, db.selfMongo())
+	if me == nil {
+		me = bson.M{"_id": 0}
+	}
+	me["host"] = localMongo()
+	setMembers(cfg, []bson.M{voter(me, true)})
+	if err := db.reconfig(ctx, localMongo(), cfg, true); err != nil {
+		return fmt.Errorf("reconfigure the set to this node alone at %s: %w", localMongo(), err)
+	}
+	return db.waitWritable(ctx, localMongo())
+}
+
+// reclaimReleased gives a released set (this node alone at 127.0.0.1, see
+// releaseMongo) its pair-link host again when the node pairs anew, so the
+// peer can reach it. It returns the config in force.
+func (db *DB) reclaimReleased(ctx context.Context, cfg bson.M, writable bool) (bson.M, error) {
+	self := db.selfMongo()
+	ms := asList(cfg["members"])
+	if me, _ := memberByHost(cfg, self); me != nil || len(ms) != 1 || asStr(ms[0]["host"]) != localMongo() {
+		return cfg, nil
+	}
+	ms[0]["host"] = self
+	setMembers(cfg, []bson.M{voter(ms[0], true)})
+	if err := db.reconfig(ctx, localMongo(), cfg, !writable); err != nil {
+		return nil, fmt.Errorf("give the released set its pair-link host %s: %w", self, err)
+	}
+	if err := db.waitWritable(ctx, localMongo()); err != nil {
+		return nil, err
+	}
+	return db.getConfig(ctx, localMongo())
 }
 
 // initiateAlone turns a standalone mongod into the one-member set rs0 and

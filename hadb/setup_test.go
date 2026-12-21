@@ -1,8 +1,11 @@
 package hadb
 
 import (
+	"errors"
 	"strings"
 	"testing"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/Easy5GCore/EasyOpen5GS/internal/hanode"
 )
@@ -195,8 +198,30 @@ func TestRelease(t *testing.T) {
 	}
 	r.host.exist[MariaDBUnitDropIn], r.host.exist[MongodUnitDropIn] = true, true
 	r.host.log, r.local.log = nil, nil
+	// Node b left as a secondary of the pair's set: the set becomes this
+	// node alone at 127.0.0.1 (seen live: a dissolved node's API could not
+	// reach MongoDB, its set still named the pair link's addresses).
+	primary := false
+	cur := cfgReply(9, member(0, hostA, 1), member(1, hostB, 0))
+	r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+		switch name {
+		case "hello":
+			return bson.M{"isWritablePrimary": primary}, nil
+		case "replSetGetConfig":
+			return cur, nil
+		case "replSetReconfig":
+			primary = true
+			cur = bson.M{"config": cmd[0].Value}
+			return bson.M{"ok": 1}, nil
+		}
+		return nil, errors.New("unexpected " + name)
+	}
 	if err := r.db.Release(ctx); err != nil {
 		t.Fatal(err)
+	}
+	c, cfg := lastReconfig(t, r.mongo)
+	if ms := asList(cfg["members"]); c.addr != local || !isForce(c) || len(ms) != 1 || ms[0]["host"] != local || asInt(ms[0]["_id"]) != 1 || asInt(ms[0]["votes"]) != 1 {
+		t.Errorf("mongo release reconfig %v force=%t", cfg, isForce(c))
 	}
 	if got := strings.Join(r.local.log, "|"); got != "STOP REPLICA|RESET REPLICA ALL|SET GLOBAL read_only=OFF" {
 		t.Errorf("mariadb %q", got)
@@ -223,5 +248,15 @@ func TestRelease(t *testing.T) {
 	r.host.log = nil
 	if err := r.db.Release(ctx); err != nil || len(r.host.log) != 0 {
 		t.Errorf("second run: %v %q", err, r.host.log)
+	}
+	// Again: nothing more to reconfigure.
+	r.mongo.calls = nil
+	if err := r.db.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range r.mongo.names() {
+		if strings.HasSuffix(n, "replSetReconfig") {
+			t.Error("a second release reconfigured the set again")
+		}
 	}
 }
