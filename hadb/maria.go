@@ -218,8 +218,27 @@ func (db *DB) mariaReseed(ctx context.Context) error {
 	} else if st.ok && st.io && st.sql && st.masterHost == db.node.Link.String() {
 		return nil // already replicating from this node
 	}
+	// The pair's GTID history goes with the dump, not only the last
+	// position: the peer's binlog state starts as this node's. Without it,
+	// a re-seeded node lost the record of the transactions it had written
+	// itself as the active node (0-2-N on node b). At the next switchover
+	// the old active, now the standby, still had them, so its copy looked
+	// errant and was archived and re-seeded for nothing (lab pair, the
+	// first switchover after a replace).
+	rows, err := db.d.Local.Query(ctx, "SELECT @@global.gtid_binlog_state AS st")
+	if err != nil {
+		return fmt.Errorf("gtid_binlog_state: %w", err)
+	}
+	history := ""
+	if len(rows) == 1 {
+		history = strings.TrimSpace(rows[0]["st"])
+	}
 	// An empty position and no binlog: the dump brings the position.
-	if err := peer.Exec(ctx, "STOP REPLICA", "RESET REPLICA ALL", "RESET MASTER", "SET GLOBAL gtid_slave_pos=''"); err != nil {
+	prelude := []string{"STOP REPLICA", "RESET REPLICA ALL", "RESET MASTER", "SET GLOBAL gtid_slave_pos=''"}
+	if history != "" {
+		prelude = append(prelude, "SET GLOBAL gtid_binlog_state="+sqlQuote(history))
+	}
+	if err := peer.Exec(ctx, prelude...); err != nil {
 		return fmt.Errorf("peer: %w", err)
 	}
 	dump := Command{Name: "mariadb-dump", Args: []string{

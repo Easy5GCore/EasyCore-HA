@@ -298,3 +298,20 @@ func TestCaughtUpAndPosition(t *testing.T) {
 		}
 	}
 }
+
+// The re-seeded peer's binlog state starts as this node's (the pair's GTID
+// history), so the transactions the peer wrote itself earlier do not make
+// the other node's copy look errant at the next switchover.
+func TestMariaReseedKeepsTheGTIDHistory(t *testing.T) {
+	r := newRig(t, hanode.A)
+	r.local.answers["SELECT @@global.gtid_binlog_state AS st"] = []Row{{"st": "0-2-18031,0-1-21239"}}
+	_ = r.db.mariaReseed(ctx) // replication never starts in this rig
+	want := []string{"STOP REPLICA", "RESET REPLICA ALL", "RESET MASTER", "SET GLOBAL gtid_slave_pos=''", "SET GLOBAL gtid_binlog_state='0-2-18031,0-1-21239'"}
+	if len(r.peer.log) < 6 || strings.Join(r.peer.log[1:6], "|") != strings.Join(want, "|") {
+		t.Fatalf("peer prelude %q", r.peer.log)
+	}
+	// And then the old active's copy is no longer errant against it.
+	if bad, err := ErrantGTIDs("0-2-18031,0-1-21239", "0-2-18031,0-1-21240"); err != nil || len(bad) != 0 {
+		t.Errorf("errant %v %v", bad, err)
+	}
+}
