@@ -346,8 +346,7 @@ func (db *DB) releaseMongo(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read the replica set (is mongod running? run this again once it is): %w", err)
 	}
-	ms := asList(cfg["members"])
-	if len(ms) == 1 && asStr(ms[0]["host"]) == localMongo() {
+	if isReleased(cfg) {
 		return db.waitWritable(ctx, localMongo())
 	}
 	me, _ := memberByHost(cfg, db.selfMongo())
@@ -367,10 +366,10 @@ func (db *DB) releaseMongo(ctx context.Context) error {
 // peer can reach it. It returns the config in force.
 func (db *DB) reclaimReleased(ctx context.Context, cfg bson.M, writable bool) (bson.M, error) {
 	self := db.selfMongo()
-	ms := asList(cfg["members"])
-	if me, _ := memberByHost(cfg, self); me != nil || len(ms) != 1 || asStr(ms[0]["host"]) != localMongo() {
+	if me, _ := memberByHost(cfg, self); me != nil || !isReleased(cfg) {
 		return cfg, nil
 	}
+	ms := asList(cfg["members"])
 	ms[0]["host"] = self
 	setMembers(cfg, []bson.M{voter(ms[0], true)})
 	if err := db.reconfig(ctx, localMongo(), cfg, !writable); err != nil {
@@ -380,6 +379,37 @@ func (db *DB) reclaimReleased(ctx context.Context, cfg bson.M, writable bool) (b
 		return nil, err
 	}
 	return db.getConfig(ctx, localMongo())
+}
+
+// isReleased: the set is this node alone at 127.0.0.1 (releaseMongo).
+func isReleased(cfg bson.M) bool {
+	ms := asList(cfg["members"])
+	return len(ms) == 1 && asStr(ms[0]["host"]) == localMongo()
+}
+
+// SetAsideReleased runs on a joining node before its mongod listens on the
+// pair link. A copy that a dissolve or a leave released (rs0 alone at
+// 127.0.0.1) still carries the pair's set id, and its forced reconfig gave
+// it a version that is usually above the active node's. Once the active
+// node lists this node, the heartbeats hand that config over and the
+// active node installs it. On the lab pair a replace left the active's set
+// as 127.0.0.1 alone, and it could not add the peer back. So such a copy
+// is set aside first (Archive, which runs only while the peer is the
+// writable primary); the active node then adds this node, and it syncs
+// from scratch. It returns the archive, or "" when there was nothing to
+// set aside.
+func (db *DB) SetAsideReleased(ctx context.Context) (string, error) {
+	cfg, err := db.getConfig(ctx, localMongo())
+	if cmdCode(err) == codeNotYetInitialized {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read the replica set (is mongod running?): %w", err)
+	}
+	if !isReleased(cfg) {
+		return "", nil
+	}
+	return db.Archive(ctx, "joining a pair: this node's MongoDB was released by an earlier dissolve or leave (rs0 alone at 127.0.0.1); set aside before it listens on the pair link")
 }
 
 // initiateAlone turns a standalone mongod into the one-member set rs0 and
@@ -592,6 +622,13 @@ func (db *DB) mongoReseed(ctx context.Context) error {
 	}
 	if !asBool(h["isWritablePrimary"]) {
 		return errors.New("re-seeding runs on the active node, which is not the primary")
+	}
+	// A released config (this node alone at 127.0.0.1) cannot take the
+	// peer: MongoDB refuses to mix 127.0.0.1 with other hosts. The active
+	// node gets one from a dissolve or, through the heartbeats, from a
+	// joining peer's released copy. It gets its pair-link host back first.
+	if cfg, err = db.reclaimReleased(ctx, cfg, true); err != nil {
+		return err
 	}
 	pm, _ := memberByHost(cfg, peer)
 	if pm != nil && asInt(pm["votes"]) == 0 && asInt(pm["priority"]) == 0 {

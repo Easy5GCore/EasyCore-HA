@@ -704,3 +704,68 @@ func TestMongoPromoteReclaimsReleasedSet(t *testing.T) {
 		}
 	}
 }
+
+// The active node's set became 127.0.0.1 alone (a joining peer's released
+// copy handed its config over through the heartbeats; seen on a replace):
+// the re-seed gives this node its pair-link host back before it adds the
+// peer, which MongoDB would refuse next to 127.0.0.1.
+func TestMongoReseedReclaimsReleasedSet(t *testing.T) {
+	r, _ := reseedRig(t, 1597386, 0, 0, member(0, local, 1))
+	if err := r.db.mongoReseed(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var recs []bson.M
+	for _, c := range r.mongo.calls {
+		if c.name == "replSetReconfig" {
+			recs = append(recs, asM(c.cmd[0].Value))
+		}
+	}
+	if len(recs) != 2 {
+		t.Fatalf("reclaim, then add the peer: %v", recs)
+	}
+	if ms := asList(recs[0]["members"]); len(ms) != 1 || ms[0]["host"] != hostA {
+		t.Errorf("reclaimed as %v", ms)
+	}
+	for _, m := range asList(recs[1]["members"]) {
+		if m["host"] == local {
+			t.Errorf("the peer added next to 127.0.0.1: %v", recs[1]["members"])
+		}
+	}
+}
+
+// A joining node sets a released copy aside before its mongod listens on
+// the pair link, and only that: a set that is the pair's, or none, stays.
+func TestSetAsideReleased(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cfg     bson.M
+		cfgErr  error
+		archive bool
+	}{
+		{"released", cfgReply(1597386, member(0, local, 1)), nil, true},
+		{"the pair's set", cfgReply(9, member(0, hostA, 1), member(1, hostB, 0)), nil, false},
+		{"never initiated", nil, &CommandError{Code: codeNotYetInitialized, Message: "no replset config has been received"}, false},
+	} {
+		r := newRig(t, hanode.B)
+		r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+			switch {
+			case name == "replSetGetConfig":
+				return tc.cfg, tc.cfgErr
+			case name == "hello" && addr == hostA:
+				return bson.M{"isWritablePrimary": true, "setName": "rs0"}, nil
+			}
+			return bson.M{"ok": 1}, nil
+		}
+		dir, err := r.db.SetAsideReleased(ctx)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		moved := has(r.host.log, "rename /var/lib/mongodb "+dir+"/mongodb")
+		if tc.archive != (dir != "" && moved) {
+			t.Errorf("%s: archive %q, steps %q", tc.name, dir, r.host.log)
+		}
+		if !tc.archive && len(r.host.log) != 0 {
+			t.Errorf("%s: touched the host: %q", tc.name, r.host.log)
+		}
+	}
+}
