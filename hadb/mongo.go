@@ -29,6 +29,7 @@ func (e *CommandError) Error() string {
 
 // Server error codes the package reacts to.
 const (
+	codeNoReplicationEnabled    = 76 // a standalone mongod (no replSetName)
 	codeInvalidReplicaSetConfig = 93 // removed from the set
 	codeNotYetInitialized       = 94 // no replica set config yet
 )
@@ -400,7 +401,9 @@ func isReleased(cfg bson.M) bool {
 // set aside.
 func (db *DB) SetAsideReleased(ctx context.Context) (string, error) {
 	cfg, err := db.getConfig(ctx, localMongo())
-	if cmdCode(err) == codeNotYetInitialized {
+	// A fresh install runs mongod standalone (NoReplicationEnabled), and a
+	// set that was never initiated has no config: neither was released.
+	if c := cmdCode(err); c == codeNotYetInitialized || c == codeNoReplicationEnabled {
 		return "", nil
 	}
 	if err != nil {

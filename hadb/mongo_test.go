@@ -750,6 +750,7 @@ func TestSetAsideReleased(t *testing.T) {
 		{"released", cfgReply(1597386, member(0, local, 1)), nil, true},
 		{"the pair's set", cfgReply(9, member(0, hostA, 1), member(1, hostB, 0)), nil, false},
 		{"never initiated", nil, &CommandError{Code: codeNotYetInitialized, Message: "no replset config has been received"}, false},
+		{"standalone (fresh install)", nil, &CommandError{Code: codeNoReplicationEnabled, Name: "NoReplicationEnabled", Message: "not running with --replSet"}, false},
 	} {
 		r := newRig(t, hanode.B)
 		r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
