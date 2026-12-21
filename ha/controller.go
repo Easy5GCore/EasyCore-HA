@@ -350,6 +350,39 @@ func (c *Controller) prepareRunDir() error {
 	return nil
 }
 
+// keepRunDirAccess gives the run directory and the control socket back to
+// the API's group when something took them. The agent's unit owns
+// /run/easyopen5gs (RuntimeDirectory=): systemd chowns it recursively to
+// root:root whenever the agent starts, which left the API unable to reach
+// this controller. On the lab pair the active node's web UI then served
+// the standby page until the controller restarted.
+func (c *Controller) keepRunDirAccess() {
+	if c.cfg.SocketGID < 0 {
+		return
+	}
+	paths := []string{filepath.Dir(c.cfg.StatusFile)}
+	if c.cfg.ControlSocket != "-" {
+		paths = append(paths, filepath.Dir(c.cfg.ControlSocket), c.cfg.ControlSocket)
+	}
+	fixed := false
+	for _, p := range paths {
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Gid) != c.cfg.SocketGID {
+			if err := os.Chown(p, 0, c.cfg.SocketGID); err != nil {
+				c.logOnce("rundir", slog.LevelError, "giving the run directory back to the API's group", "path", p, "err", err)
+				return
+			}
+			fixed = true
+		}
+	}
+	if fixed {
+		c.log.Warn("the run directory or the control socket had lost the API's group (an agent restart): given back")
+	}
+}
+
 // Role is this node's current role.
 func (c *Controller) Role() Role {
 	c.mu.Lock()
@@ -668,6 +701,7 @@ func (c *Controller) publishLoop(ctx context.Context) {
 }
 
 func (c *Controller) publish() {
+	c.keepRunDirAccess()
 	st := c.Status()
 	b, err := marshalStatus(st)
 	if err == nil {
