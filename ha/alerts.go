@@ -14,7 +14,18 @@ import (
 type alertState struct {
 	Alert
 	until time.Time // event alerts: shown until then; zero: standing
+	// logged is when the alert was last logged (raised, or its text
+	// changed): a standing alert whose text keeps changing is logged again
+	// at most every alertRelog.
+	logged time.Time
 }
+
+// alertRelog: a standing alert whose text changes (an error message that
+// varies) is logged again at most this often. Every line is an event in the
+// journal and the History tab: a text that changed every second (the
+// replication alert carried its running duration) logged one line a second,
+// 432 rows in one History list on the lab pair.
+const alertRelog = 5 * time.Minute
 
 // raiseLocked raises an event alert for ttl.
 func (c *Controller) raiseLocked(key, level, text string, ttl time.Duration) {
@@ -40,14 +51,16 @@ func (c *Controller) standLocked(key string, on bool, level, text string) {
 		return
 	}
 	if a == nil || !a.until.IsZero() || a.Text != text || a.Level != level {
-		if a == nil || a.Text != text {
-			c.log.Warn("alert", "key", key, "level", level, "text", text)
-		}
-		since := c.clock.Now()
+		now := c.clock.Now()
+		since, logged := now, time.Time{}
 		if a != nil {
-			since = a.Since
+			since, logged = a.Since, a.logged
 		}
-		c.alerts[key] = &alertState{Alert: Alert{Key: key, Level: level, Text: text, Since: wall(since)}}
+		if a == nil || !a.until.IsZero() || a.Level != level || now.Sub(logged) >= alertRelog {
+			c.log.Warn("alert", "key", key, "level", level, "text", text)
+			logged = now
+		}
+		c.alerts[key] = &alertState{Alert: Alert{Key: key, Level: level, Text: text, Since: wall(since)}, logged: logged}
 	}
 }
 
@@ -90,7 +103,7 @@ func (c *Controller) alertsLocked(now time.Time) {
 	// copy falls behind; a switchover and D4 are refused meanwhile.
 	broken := c.role != RoleActive && !c.followBadSince.IsZero() && now.Sub(c.followBadSince) >= replicationAlert
 	c.standLocked("replication", broken, "warning",
-		"replication from the active is broken for "+now.Sub(c.followBadSince).Round(time.Second).String()+": "+c.followErr)
+		"replication from the active is broken (since "+wall(c.followBadSince).UTC().Format("15:04:05")+" UTC): "+c.followErr)
 	c.standLocked("heartbeat-path", len(downPaths) == 1, "warning",
 		"one heartbeat path is down ("+strings.Join(downPaths, ", ")+"): the peer is heard on the other only")
 	var foreign []string

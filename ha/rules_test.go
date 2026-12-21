@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -1087,7 +1088,9 @@ func TestHeartbeatPathDownAlert(t *testing.T) {
 // the follow errors were only logged. After 30 s of failing replication the
 // standby alerts; the alert clears when replication works again.
 func TestReplicationBrokenAlert(t *testing.T) {
+	var logs bytes.Buffer
 	r := standbyBehind(t)
+	r.c.log = slog.New(slog.NewTextHandler(&logs, nil))
 	r.data.set(func(d *fakeData) { d.followErr = errors.New("mariadb: replication is not running (io=false sql=true)") })
 	r.run(20*time.Second, r.beats(activePeer(1)))
 	if r.hasAlert("replication") {
@@ -1097,6 +1100,16 @@ func TestReplicationBrokenAlert(t *testing.T) {
 	r.wantRole(RoleStandby)
 	if !r.hasAlert("replication") {
 		t.Fatal("no replication alert after 40 s of failing replication")
+	}
+	// It is logged once, not every second (the lab pair's History listed
+	// 432 replication alerts, one a second, each with its new duration),
+	// also while the error's text varies.
+	for i := 0; i < 30; i++ {
+		r.data.set(func(d *fakeData) { d.followErr = fmt.Errorf("mariadb: replication is not running (retry %d)", i) })
+		r.run(2*time.Second, r.beats(activePeer(1)))
+	}
+	if n := strings.Count(logs.String(), "key=replication"); n != 1 {
+		t.Errorf("the replication alert was logged %d times in 100 s", n)
 	}
 	r.data.set(func(d *fakeData) { d.followErr = nil })
 	r.run(15*time.Second, r.beats(activePeer(1)))
