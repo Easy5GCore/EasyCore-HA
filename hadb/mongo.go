@@ -258,6 +258,9 @@ func (db *DB) mongoPromote(ctx context.Context, forced bool) error {
 			return nil // already primary and the only voter
 		}
 	}
+	if !asBool(h["isWritablePrimary"]) {
+		db.unfreeze(ctx)
+	}
 	if forced {
 		return db.forceAlone(ctx, cfg, self)
 	}
@@ -339,6 +342,16 @@ func (db *DB) initiateAlone(ctx context.Context, self string) error {
 		return fmt.Errorf("replSetInitiate: %w", err)
 	}
 	return db.waitWritable(ctx, localMongo())
+}
+
+// unfreeze ends this node's stepdown period. A mongod that stepped down
+// (replSetStepDown 120 on a release) stands for no election until the
+// period ends, so a switchover back within two minutes could not make it
+// primary: the promotion timed out and the core stayed down.
+func (db *DB) unfreeze(ctx context.Context) {
+	if _, err := db.run(ctx, localMongo(), bson.D{{Key: "replSetFreeze", Value: 0}}); err != nil {
+		db.log.Warn("replSetFreeze 0 (ending this node's stepdown period)", "err", err)
+	}
 }
 
 // caughtUpWith polls (peerWait) until this node has applied the last

@@ -121,6 +121,8 @@ func TestMongoPromoteGraceful(t *testing.T) {
 		case name == "replSetStepDown":
 			stepped = true
 			return nil, errors.New("connection closed")
+		case name == "replSetFreeze" && addr == local:
+			return bson.M{"ok": 1}, nil
 		}
 		return nil, errors.New("unexpected " + addr + " " + name)
 	}
@@ -128,7 +130,7 @@ func TestMongoPromoteGraceful(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		local + " hello", local + " replSetGetConfig", hostA + " hello", hostA + " replSetGetConfig",
+		local + " hello", local + " replSetGetConfig", local + " replSetFreeze", hostA + " hello", hostA + " replSetGetConfig",
 		hostA + " replSetReconfig", hostA + " replSetStepDown", local + " hello", local + " replSetGetConfig", local + " replSetReconfig",
 	}
 	if strings.Join(r.mongo.names(), "|") != strings.Join(want, "|") {
@@ -150,7 +152,7 @@ func TestMongoPromoteGraceful(t *testing.T) {
 		t.Errorf("second reconfig %v", m2)
 	}
 	// The step down waits for a caught-up secondary (no force).
-	for _, e := range r.mongo.calls[5].cmd {
+	for _, e := range r.mongo.calls[6].cmd {
 		if e.Key == "force" {
 			t.Error("graceful step down must not force")
 		}
@@ -213,6 +215,59 @@ func TestMongoPromoteGracefulPeerAlreadyDemoted(t *testing.T) {
 			if asInt(m["votes"]) != int64(want) || asInt(m["priority"]) != int64(want) {
 				t.Errorf("%s: member %v, want votes/priority %d", tc.name, m, want)
 			}
+		}
+	}
+}
+
+// A node that stepped down less than two minutes ago (its own release: a
+// switchover and back) stands for no election until its stepdown period
+// ends: the promotion ends the period first (replSetFreeze 0), on the
+// forced and the graceful paths.
+func TestMongoPromoteEndsStepdownPeriod(t *testing.T) {
+	status := bson.M{"optimes": bson.M{"appliedOpTime": bson.M{"ts": bson.Timestamp{T: 100, I: 1}, "t": int64(4)}}}
+	for _, forced := range []bool{false, true} {
+		r := newRig(t, hanode.B)
+		primary, frozen := false, true
+		elect := func() {
+			if !frozen {
+				primary = true
+			}
+		}
+		r.mongo.handle = func(addr, name string, cmd bson.D) (bson.M, error) {
+			switch {
+			case name == "hello" && addr == local:
+				return bson.M{"isWritablePrimary": primary}, nil
+			case name == "hello":
+				return bson.M{"isWritablePrimary": false}, nil
+			case name == "replSetGetStatus":
+				return status, nil
+			case name == "replSetGetConfig":
+				return cfgReply(3, member(0, hostA, 1), member(1, hostB, 0)), nil
+			case name == "replSetFreeze" && addr == local:
+				if v, _ := cmd[0].Value.(int); v == 0 {
+					frozen = false
+				}
+				return bson.M{"ok": 1}, nil
+			case name == "replSetReconfig":
+				if forced {
+					elect() // a one-member set elects itself, unless frozen
+				}
+				return bson.M{"ok": 1}, nil
+			case name == "replSetStepUp" && addr == local:
+				if frozen {
+					return nil, &CommandError{Code: 125, Message: "Election failed."}
+				}
+				elect()
+				return bson.M{"ok": 1}, nil
+			}
+			return nil, errors.New("unexpected " + name)
+		}
+		if err := r.db.mongoPromote(ctx, forced); err != nil {
+			t.Fatalf("forced=%t: %v (%v)", forced, err, r.mongo.names())
+		}
+		names := strings.Join(r.mongo.names(), "|")
+		if i, j := strings.Index(names, local+" replSetFreeze"), strings.Index(names, local+" replSetReconfig"); i < 0 || i > j {
+			t.Errorf("forced=%t: the stepdown period is not ended before the reconfig: %s", forced, names)
 		}
 	}
 }
