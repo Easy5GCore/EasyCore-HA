@@ -83,3 +83,48 @@ func mergeMongodConf(existing []byte, link string) ([]byte, bool, error) {
 	}
 	return out, true, nil
 }
+
+// unbindMongodConf takes link out of net.bindIp (127.0.0.1 stays, and so
+// does every other address and setting) after the node left its pair.
+func unbindMongodConf(existing []byte, link string) ([]byte, bool, error) {
+	var cur struct {
+		Net struct {
+			BindIP string `yaml:"bindIp"`
+		} `yaml:"net"`
+	}
+	if err := yaml.Unmarshal(existing, &cur); err != nil {
+		return nil, false, fmt.Errorf("mongod.conf: %w", err)
+	}
+	addrs := []string{}
+	found := false
+	for _, a := range strings.Split(cur.Net.BindIP, ",") {
+		switch a = strings.TrimSpace(a); {
+		case a == link:
+			found = true
+		case a != "":
+			addrs = append(addrs, a)
+		}
+	}
+	if !found {
+		return existing, false, nil
+	}
+	if len(addrs) == 0 {
+		addrs = []string{"127.0.0.1"}
+	}
+	f, err := parser.ParseBytes(existing, parser.ParseComments)
+	if err != nil {
+		return nil, false, fmt.Errorf("mongod.conf: %w", err)
+	}
+	p, err := yaml.PathString("$.net.bindIp")
+	if err != nil {
+		return nil, false, err
+	}
+	if err := p.ReplaceWithReader(f, strings.NewReader(strings.Join(addrs, ","))); err != nil {
+		return nil, false, fmt.Errorf("mongod.conf net.bindIp: %w", err)
+	}
+	out := []byte(f.String())
+	if !bytes.HasSuffix(out, []byte("\n")) {
+		out = append(out, '\n')
+	}
+	return out, true, nil
+}

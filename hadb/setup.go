@@ -59,6 +59,27 @@ func (db *DB) RenderMariaDBDropIn() string {
 	return b.String()
 }
 
+// RenderMariaDBReleased is the MariaDB drop-in of a node that left its pair
+// (dissolve, leave): the binary log stays (a later pairing goes on from its
+// GTIDs), but the node starts writable and binds to localhost only (the
+// pair link is gone). Without it a dissolved node came back read-only after
+// its next restart: its web UI could not sign anyone in.
+func (db *DB) RenderMariaDBReleased() string {
+	var b strings.Builder
+	b.WriteString("# Written by EasyOpen5GS when this node left its high-availability pair.\n")
+	b.WriteString("# A new pairing rewrites it; local settings go in a file that sorts later.\n")
+	b.WriteString("[mysqld]\n")
+	fmt.Fprintf(&b, "server_id = %d\n", db.serverID())
+	b.WriteString("bind-address = 127.0.0.1\n")
+	b.WriteString("log_bin = mariadb-bin\n")
+	b.WriteString("binlog_format = ROW\n")
+	b.WriteString("gtid_strict_mode = ON\n")
+	b.WriteString("log_slave_updates = ON\n")
+	b.WriteString("binlog_expire_logs_seconds = 259200\n")
+	b.WriteString("read_only = OFF\n")
+	return b.String()
+}
+
 // RenderMongodConf is /etc/mongod.conf of an HA node: the packaged settings
 // plus the replica set name and the pair link address.
 func (db *DB) RenderMongodConf() string {
@@ -124,6 +145,52 @@ func (db *DB) Install(ctx context.Context) (bool, error) {
 		}
 	}
 	return changed, nil
+}
+
+// Release turns this node's databases into a single node's after it left
+// its pair (dissolve on the node that stays, leave on the node that goes):
+// MariaDB stops replicating, forgets its source and is writable at once and
+// at every start; the units no longer wait for the pair link's address
+// (they failed after 60 s once ha0 was gone: no database after a reboot);
+// mongod.conf no longer binds to that address (mongod would not start).
+// The data stays as it is, and so does MongoDB's replica set (the next
+// pairing re-seeds the node or adds its peer back). Nothing restarts: the
+// files take effect at the next start.
+func (db *DB) Release(ctx context.Context) error {
+	h := db.d.Host
+	if err := db.d.Local.Exec(ctx, "STOP REPLICA", "RESET REPLICA ALL", "SET GLOBAL read_only=OFF"); err != nil {
+		return fmt.Errorf("mariadb: %w", err)
+	}
+	if _, err := h.WriteFile(MariaDBDropInPath, []byte(db.RenderMariaDBReleased()), 0o644); err != nil {
+		return err
+	}
+	reload := false
+	for _, p := range []string{MariaDBUnitDropIn, MongodUnitDropIn} {
+		if h.Exists(p) {
+			if err := h.RemoveAll(p); err != nil {
+				return err
+			}
+			reload = true
+		}
+	}
+	if reload {
+		if err := h.Systemctl(ctx, "daemon-reload", ""); err != nil {
+			return err
+		}
+	}
+	cur, err := h.ReadFile(MongodConfPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	out, changed, err := unbindMongodConf(cur, db.node.Link.String())
+	if err != nil || !changed {
+		return err
+	}
+	_, err = h.WriteFile(MongodConfPath, out, 0o644)
+	return err
 }
 
 // installMongodConf sets the replica set name and the link address in

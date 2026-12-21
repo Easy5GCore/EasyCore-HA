@@ -88,17 +88,17 @@ type Controller struct {
 	idleSince                   time.Time
 	// maintAt is the last tick in maintenance mode: the clocks maintenance
 	// freezes (Gone, Idle, D3, D4) count only time after it.
-	maintAt time.Time
-	goneSince                   time.Time
-	ownCostBadSince             time.Time
-	routingUnknownSince         time.Time
-	healthUnknownSince          time.Time
-	probeBadSince               time.Time
-	addrsGoneAt                 time.Time
-	s1Last                      time.Time
-	s1Count                     int
-	degradedSince               time.Time
-	lastReconcile               time.Time
+	maintAt             time.Time
+	goneSince           time.Time
+	ownCostBadSince     time.Time
+	routingUnknownSince time.Time
+	healthUnknownSince  time.Time
+	probeBadSince       time.Time
+	addrsGoneAt         time.Time
+	s1Last              time.Time
+	s1Count             int
+	degradedSince       time.Time
+	lastReconcile       time.Time
 	// followBadSince: the follow job (this standby's replication) has
 	// failed since then (zero: it works); followErr is the last error.
 	followBadSince time.Time

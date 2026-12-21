@@ -182,3 +182,46 @@ func TestInstallMongodConfSectionsMissing(t *testing.T) {
 		}
 	}
 }
+
+// A node that left its pair: MariaDB stops replicating and is writable now
+// and at every start, the units no longer wait for the pair link, and
+// mongod.conf no longer binds to its address. Run twice, it changes
+// nothing more.
+func TestRelease(t *testing.T) {
+	r := newRig(t, hanode.B)
+	r.host.files[MongodConfPath] = []byte(operatorConf)
+	if _, err := r.db.Install(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r.host.exist[MariaDBUnitDropIn], r.host.exist[MongodUnitDropIn] = true, true
+	r.host.log, r.local.log = nil, nil
+	if err := r.db.Release(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(r.local.log, "|"); got != "STOP REPLICA|RESET REPLICA ALL|SET GLOBAL read_only=OFF" {
+		t.Errorf("mariadb %q", got)
+	}
+	cnf := string(r.host.files[MariaDBDropInPath])
+	if strings.Contains(cnf, "read_only = ON") || !strings.Contains(cnf, "read_only = OFF") || !strings.Contains(cnf, "bind-address = 127.0.0.1\n") || strings.Contains(cnf, "192.0.2.") {
+		t.Errorf("mariadb drop-in:\n%s", cnf)
+	}
+	conf := string(r.host.files[MongodConfPath])
+	if !strings.Contains(conf, "bindIp: 127.0.0.1,198.51.100.5\n") || !strings.Contains(conf, "# local tuning") || !strings.Contains(conf, "replSetName: rs0") {
+		t.Errorf("mongod.conf:\n%s", conf)
+	}
+	for _, want := range []string{"remove " + MariaDBUnitDropIn, "remove " + MongodUnitDropIn, "systemctl daemon-reload "} {
+		if !has(r.host.log, want) {
+			t.Errorf("missing %q in %q", want, r.host.log)
+		}
+	}
+	for _, l := range r.host.log {
+		if strings.HasPrefix(l, "systemctl restart") {
+			t.Errorf("a release restarts nothing: %q", l)
+		}
+	}
+	r.host.exist = map[string]bool{}
+	r.host.log = nil
+	if err := r.db.Release(ctx); err != nil || len(r.host.log) != 0 {
+		t.Errorf("second run: %v %q", err, r.host.log)
+	}
+}
