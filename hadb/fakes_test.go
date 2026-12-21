@@ -3,8 +3,10 @@ package hadb
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -130,7 +132,14 @@ func (h *fakeHost) Rename(a, b string) error {
 	h.log = append(h.log, "rename "+a+" "+b)
 	return nil
 }
-func (h *fakeHost) RemoveAll(p string) error { h.log = append(h.log, "remove "+p); return nil }
+func (h *fakeHost) RemoveAll(p string) error {
+	// The real host's guard: only set-aside copies and archives go.
+	if !strings.HasSuffix(p, ".old") && !strings.HasPrefix(filepath.Clean(p), ArchiveDir+"/") {
+		return fmt.Errorf("refusing to remove %s", p)
+	}
+	h.log = append(h.log, "remove "+p)
+	return nil
+}
 func (h *fakeHost) MkdirLike(d, l string) error {
 	h.log = append(h.log, "mkdir "+d+" like "+l)
 	return nil

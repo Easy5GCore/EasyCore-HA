@@ -209,7 +209,7 @@ func TestRelease(t *testing.T) {
 	if !strings.Contains(conf, "bindIp: 127.0.0.1,198.51.100.5\n") || !strings.Contains(conf, "# local tuning") || !strings.Contains(conf, "replSetName: rs0") {
 		t.Errorf("mongod.conf:\n%s", conf)
 	}
-	for _, want := range []string{"remove " + MariaDBUnitDropIn, "remove " + MongodUnitDropIn, "systemctl daemon-reload "} {
+	for _, want := range []string{"rename " + MariaDBUnitDropIn + " " + MariaDBUnitDropIn + ".old", "rename " + MongodUnitDropIn + " " + MongodUnitDropIn + ".old", "systemctl daemon-reload "} {
 		if !has(r.host.log, want) {
 			t.Errorf("missing %q in %q", want, r.host.log)
 		}

@@ -164,10 +164,12 @@ func (db *DB) Release(ctx context.Context) error {
 	if _, err := h.WriteFile(MariaDBDropInPath, []byte(db.RenderMariaDBReleased()), 0o644); err != nil {
 		return err
 	}
+	// The units' link wait is set aside as *.old (systemd reads *.conf
+	// only; a new pairing writes it again), never deleted.
 	reload := false
 	for _, p := range []string{MariaDBUnitDropIn, MongodUnitDropIn} {
 		if h.Exists(p) {
-			if err := h.RemoveAll(p); err != nil {
+			if err := h.Rename(p, p+".old"); err != nil {
 				return err
 			}
 			reload = true
