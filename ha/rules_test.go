@@ -638,13 +638,20 @@ func TestPromotingTermNotServed(t *testing.T) {
 }
 
 // V1: a cost only counts as a term from the unheard peer and within the
-// newest known term + 100; the old default 10 is ignored with an alert.
+// newest known term + 100; the default 10 (a peer without the controller)
+// and an implausible cost are ignored, each with its own alert.
 func TestCostDerivedTerms(t *testing.T) {
 	r := newRig(t, withState(persisted{Term: 1, DataTerm: 1, ServedTerm: 1}))
 	r.peerW(func(n *wnode) { n.cost, n.attached = 10, false })
 	r.run(2*time.Second, nil)
-	if st := r.c.Status(); st.ServedTerm != 1 || !r.hasAlert("implausible-cost") {
-		t.Fatalf("cost 10 must be ignored with an alert: served %d, alerts %v", st.ServedTerm, st.Alerts)
+	if st := r.c.Status(); st.ServedTerm != 1 || !r.hasAlert("peer-default-cost") || r.hasAlert("implausible-cost") {
+		t.Fatalf("cost 10 must be ignored with the default-cost alert: served %d, alerts %v", st.ServedTerm, st.Alerts)
+	}
+	ri := newRig(t, withState(persisted{Term: 1, DataTerm: 1, ServedTerm: 1}))
+	ri.peerW(func(n *wnode) { n.cost, n.attached = FloatingCost(500), false })
+	ri.run(2*time.Second, nil)
+	if st := ri.c.Status(); st.ServedTerm != 1 || !ri.hasAlert("implausible-cost") {
+		t.Fatalf("term 500 from the peer's cost must be ignored as implausible: served %d, alerts %v", st.ServedTerm, st.Alerts)
 	}
 	r.peerW(func(n *wnode) { n.cost = FloatingCost(7) })
 	r.run(2*time.Second, nil)
