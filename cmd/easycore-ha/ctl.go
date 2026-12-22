@@ -234,7 +234,7 @@ func printStatus(w io.Writer, st ha.Status, stale bool) {
 	p("Peer Seen On Management", ago(pv.SeenMgmt, now))
 	p("Peer Health", healthWord(pv.Health))
 	p("Peer Identity Matches", yesNo(pv.IdentityOK))
-	p("Files Caught Up", yesNo(pv.CaughtUp))
+	p("Peer Files Caught Up", yesNo(pv.CaughtUp))
 	if st.Unseeded {
 		p("Seeded", "No")
 	}

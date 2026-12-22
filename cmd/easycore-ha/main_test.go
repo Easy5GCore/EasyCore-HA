@@ -204,7 +204,7 @@ func TestStatusWordsAreTitleCase(t *testing.T) {
 		t.Fatalf("%d %s", code, errs)
 	}
 	for _, w := range []string{"Node: A", "Role: Active", "Status: Current", "Floating Cost: 59993", "Maintenance: Off", "Health: Unhealthy",
-		"Failing Checks: epdg-main.service, xdp ens19", "Egress Guard: Not Reported", "Peer Role: Standby", "Files Caught Up: Yes",
+		"Failing Checks: epdg-main.service, xdp ens19", "Egress Guard: Not Reported", "Peer Role: Standby", "Peer Files Caught Up: Yes",
 		"Last Transition: Promoting To Active, 1m0s Ago", "Floating Addresses Here: 198.51.100.30"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("status lacks %q:\n%s", w, out)
