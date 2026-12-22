@@ -43,7 +43,10 @@ func init() {
 	hanode.OnConfigure(func(p hanode.Product) {
 		SecretDir = "/etc/" + p.Name + "/ha"
 		Databases = slices.Clone(p.Databases)
-		AppDatabase = p.Databases[0]
+		AppDatabase = ""
+		if len(p.Databases) > 0 {
+			AppDatabase = p.Databases[0]
+		}
 		ArchiveDir = "/var/lib/" + p.Name + "/ha/archive"
 		ProbeCollection = p.Name + "_ha_probe"
 		MariaDBDropInPath = "/etc/mysql/mariadb.conf.d/70-" + p.Name + "-ha.cnf"

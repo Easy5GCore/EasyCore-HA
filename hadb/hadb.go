@@ -158,8 +158,29 @@ const (
 	rejoinWait = 10
 )
 
-// New returns the database role manager of node.
+// ErrNoDatabase means the configured product has no database: there is
+// nothing for hadb to manage (a files-only product such as the ePDG host
+// uses package filedata instead).
+var ErrNoDatabase = errors.New("hadb: the configured product has no database (hanode.Product.Databases is empty)")
+
+// NewChecked is New for a caller that cannot rule out a product without a
+// database: it returns ErrNoDatabase instead of panicking.
+func NewChecked(node hanode.Node, d Deps) (*DB, error) {
+	if len(Databases) == 0 {
+		return nil, ErrNoDatabase
+	}
+	return New(node, d), nil
+}
+
+// New returns the database role manager of node. It panics with
+// ErrNoDatabase when the configured product has no database: that is a
+// programming error (use NewChecked, or package filedata for such a
+// product), and a manager with nothing to manage would only fail later and
+// less clearly.
 func New(node hanode.Node, d Deps) *DB {
+	if len(Databases) == 0 {
+		panic(ErrNoDatabase)
+	}
 	if d.Local == nil {
 		d.Local = newSocketSQL("/run/mysqld/mysqld.sock")
 	}

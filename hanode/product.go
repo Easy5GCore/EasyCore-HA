@@ -25,7 +25,9 @@ type Product struct {
 	// Display is the name in texts written into files ("EasyOpen5GS").
 	Display string
 	// Databases are the MariaDB databases a re-seed and an archive dump,
-	// the app database first (it holds the write probe).
+	// the app database first (it holds the write probe). A product with
+	// no database at all (the ePDG host: files only) leaves Databases
+	// empty and Mongo false; package hadb is then not usable for it.
 	Databases []string
 	// Mongo: the product keeps data in MongoDB (replica set rs0). Without
 	// it hadb manages MariaDB alone.
@@ -55,8 +57,8 @@ func (p Product) Validate() error {
 	if p.Display == "" {
 		return errors.New("product display name is empty")
 	}
-	if len(p.Databases) == 0 {
-		return errors.New("product has no database")
+	if len(p.Databases) == 0 && p.Mongo {
+		return errors.New("product keeps data in MongoDB but names no MariaDB database (the app database comes first)")
 	}
 	for _, d := range p.Databases {
 		if !dbRe.MatchString(d) {

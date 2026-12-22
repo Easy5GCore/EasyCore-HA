@@ -2,6 +2,7 @@ package hadb
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -189,3 +190,19 @@ func TestAdminGrantOptionOnlyWithAccountCopy(t *testing.T) {
 }
 
 var _ = time.Second
+
+func TestNoDatabaseProductRefused(t *testing.T) {
+	saved := Databases
+	t.Cleanup(func() { Databases = saved })
+	Databases = nil
+	if _, err := NewChecked(hanode.Node{}, Deps{}); !errors.Is(err, ErrNoDatabase) {
+		t.Fatalf("NewChecked: %v", err)
+	}
+	defer func() {
+		if r := recover(); !errors.Is(r.(error), ErrNoDatabase) {
+			t.Fatalf("New panicked with %v", r)
+		}
+	}()
+	New(hanode.Node{}, Deps{})
+	t.Fatal("New did not refuse")
+}

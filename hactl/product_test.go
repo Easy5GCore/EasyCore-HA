@@ -103,7 +103,7 @@ func TestConfigureNamesEverything(t *testing.T) {
 	if got := hanode.Current(); got.Name != "easyims" || got.Mongo || !got.CopyAccounts {
 		t.Errorf("current %+v", got)
 	}
-	for _, bad := range []hanode.Product{{Name: "Easy", Display: "x", Databases: []string{"a"}}, {Name: "easyims", Display: "EasyIMS"},
+	for _, bad := range []hanode.Product{{Name: "Easy", Display: "x", Databases: []string{"a"}}, {Name: "easyims", Display: "EasyIMS", Mongo: true},
 		{Name: "easyims", Display: "EasyIMS", Databases: []string{"a;b"}}} {
 		if err := hanode.Configure(bad); err == nil {
 			t.Errorf("accepted %+v", bad)
