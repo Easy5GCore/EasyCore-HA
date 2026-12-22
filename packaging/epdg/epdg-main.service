@@ -9,7 +9,7 @@ After=docker.service network-online.target epdg-aaa.service
 [Service]
 Type=simple
 EnvironmentFile=/etc/default/easycore-epdg
-ExecStart=/usr/bin/docker compose -p ${EPDG_PROJECT} -f ${EPDG_COMPOSE} -f ${EPDG_COMPOSE_HA} up --no-deps --no-recreate epdg
+ExecStart=/usr/bin/docker compose -p ${EPDG_PROJECT} -f ${EPDG_COMPOSE} -f ${EPDG_COMPOSE_HA} up --no-deps epdg
 # A release stops the ePDG first: its SIGTERM sends the IKE Deletes and the
 # S2b Delete Session Requests. The controller's kill never stops a unit while
 # a process of the slice lives (that SIGTERM would release sessions the peer

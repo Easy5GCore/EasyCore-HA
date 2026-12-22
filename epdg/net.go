@@ -269,6 +269,18 @@ func (n *Net) Activate(ctx context.Context, cost int) error {
 	promoting := statErr != nil
 	if promoting {
 		n.log.Info("ePDG network: activating", "cost", cost)
+		// A promotion starts from nothing: a process in the slice, or a
+		// live XDP program on the interface, belongs to an old instance
+		// that may still serve. Checked before anything changes, so such an
+		// instance never gets the floating addresses back.
+		if pop, err := slicePopulated(n.paths.CgroupRoot, n.cfg.Slice); err != nil {
+			return fmt.Errorf("read the slice: %w", err)
+		} else if pop {
+			return fmt.Errorf("processes are still running in %s: not starting a second instance", n.cfg.Slice)
+		}
+		if err := n.noXDP(ctx); err != nil {
+			return err
+		}
 	}
 	if err := n.step(ctx, "record the role", func() error {
 		return hanode.WriteApplied(n.paths.Applied, hanode.Applied{Active: true, Cost: cost})
@@ -291,19 +303,6 @@ func (n *Net) Activate(ctx context.Context, cost int) error {
 		return os.WriteFile(n.paths.Marker, []byte(n.now().UTC().Format(time.RFC3339)+"\n"), 0o644)
 	}); err != nil {
 		return err
-	}
-	if promoting {
-		// A promotion starts from nothing: a process in the slice, or a
-		// live XDP program on the interface, belongs to an old instance
-		// that still serves, and starting a second one would fight it.
-		if pop, err := slicePopulated(n.paths.CgroupRoot, n.cfg.Slice); err != nil {
-			return fmt.Errorf("read the slice: %w", err)
-		} else if pop {
-			return fmt.Errorf("processes are still running in %s: not starting a second instance", n.cfg.Slice)
-		}
-		if err := n.noXDP(ctx); err != nil {
-			return err
-		}
 	}
 	if err := n.step(ctx, "start the active target", func() error {
 		_, err := n.run.Run(ctx, "systemctl", "start", hanode.ActiveTarget)

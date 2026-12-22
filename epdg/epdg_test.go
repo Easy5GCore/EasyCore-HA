@@ -515,12 +515,13 @@ func TestActivateOrderAndFiles(t *testing.T) {
 	if err := n.Activate(t.Context(), 59998); err != nil {
 		t.Fatalf("%v\n%s", err, strings.Join(h.events, "\n"))
 	}
-	// cost (vtysh, then frr.conf), addresses, route, marker, bpftool, target.
+	// The old-instance check (bpftool) first, before anything changes; then
+	// cost (vtysh, then frr.conf), addresses, route, marker, target.
 	cost := "vtysh -c configure terminal -c interface svc0 -c ip ospf cost 59998"
+	mustBefore(t, h, "bpftool net -j", cost)
 	mustBefore(t, h, cost, "networkctl reload")
 	mustBefore(t, h, "networkctl reload", "ip route replace 203.0.113.0/24 via 192.0.2.1 dev ens19 src 198.51.100.30")
-	mustBefore(t, h, "ip route replace", "bpftool net -j")
-	mustBefore(t, h, "bpftool net -j", "systemctl start "+hanode.ActiveTarget)
+	mustBefore(t, h, "ip route replace", "systemctl start "+hanode.ActiveTarget)
 	mustBefore(t, h, "systemctl start "+hanode.ActiveTarget, "systemctl is-active epdg-main.service")
 	if !exists(h.paths.Marker) {
 		t.Error("no marker")

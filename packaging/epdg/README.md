@@ -13,7 +13,7 @@ its network part and `filedata` as its data part). All addresses below are docum
 | `easycore-ha.service` | The controller. `Type=notify`, `WatchdogSec=10s`, `Restart=always`; runs only where `/etc/epdg/node.yaml` exists. Stopping it changes nothing on the host. | `/etc/systemd/system/` |
 | `epdg-ha-active.target` | Pulls in the two services. `ConditionPathExists=/run/epdg/ha/active`: nothing starts on a node that is not active. | `/etc/systemd/system/` |
 | `epdgha.slice` | The cgroup every container lives in. The kill works on it. | `/etc/systemd/system/` |
-| `epdg-aaa.service`, `epdg-main.service` | One compose service each, in the foreground (`docker compose up --no-deps --no-recreate`), `Restart=on-failure`, wanted only by the target. `ExecStop` is `docker compose stop -t 15`, used by a release. | `/etc/systemd/system/` |
+| `epdg-aaa.service`, `epdg-main.service` | One compose service each, in the foreground (`docker compose up --no-deps`: a container whose settings changed is re-created, so none outlives a change of restart policy or slice), `Restart=on-failure`, wanted only by the target. `ExecStop` is `docker compose stop -t 15`, used by a release. | `/etc/systemd/system/` |
 | `easycore-epdg.env.example` | `EPDG_PROJECT`, `EPDG_COMPOSE`, `EPDG_COMPOSE_HA`, read by the two services. | `/etc/default/easycore-epdg` |
 | `compose.ha.yml` | The compose override: `restart: "no"`, `cgroup_parent: epdgha.slice`, and the state directory mounted read-write for the restart counter. | next to your `compose.yml` |
 | `epdg.yaml.example` | The controller's configuration (the same on both nodes). | `/etc/epdg/ha/epdg.yaml` |
