@@ -1,0 +1,66 @@
+# /etc/epdg/ha/epdg.yaml: the ePDG pair's HA configuration (the same on both
+# nodes). Documentation addresses only: replace them with your own.
+# Validate with: easycore-ha check
+
+# The floating /32s and the dummy link that carries them. The link and its
+# persistent networkd file (<network_file>, default <link>.network, passive
+# in OSPF) exist on both nodes WITHOUT the addresses: the active node's
+# drop-in under /run/systemd/network adds them.
+floating:
+  link: svc0
+  network_file: 10-svc0.network
+  addresses: [198.51.100.30/32, 198.51.100.31/32]
+
+# Routes that need a floating source: added right after the addresses,
+# removed before them (only a route with exactly this via and src).
+routes:
+  - {to: 203.0.113.0/24, via: 192.0.2.1, dev: ens19, src: 198.51.100.30}
+
+# The interface whose `ip ospf cost` carries the floating cost. FRR is told
+# with vtysh, and the same line is written into frr_conf. FRR is never
+# reloaded.
+ospf_interface: svc0
+frr_conf: /etc/frr/frr.conf
+
+# Started in this order by the active target, stopped in the reverse order by
+# a release. Each unit must be active, its sockets bound and its programs
+# attached before the next one is waited for.
+units:
+  - name: epdg-aaa.service
+    listen: ["tcp 198.51.100.31:3868"]
+  - name: epdg-main.service
+    listen:
+      - "udp 198.51.100.30:500"
+      - "udp 198.51.100.30:4500"
+      - "udp 198.51.100.30:2123"   # S2b: the ePDG runs on without it, the pair must not
+      - "udp 198.51.100.30:2152"
+      - "tcp 198.51.100.30:8080"
+    xdp: [ens19]       # native XDP attached by the ePDG
+    tcx: [vc-xfrm0]    # tcx ingress attached by the ePDG
+
+# Every container process lives in this slice (compose cgroup_parent). The
+# kill writes 1 to /sys/fs/cgroup/<slice>/cgroup.kill.
+slice: epdgha.slice
+
+# Answers 200 with a growing uptime_seconds while the ePDG works.
+status_url: http://198.51.100.30:8080/api/v1/status
+
+# What a node that gives the service up removes from the kernel. Nothing
+# else is touched (no other nftables table, no other route).
+cleanup:
+  xfrm_interface: vc-xfrm0
+  flush_xfrm: true       # ip xfrm state flush; ip xfrm policy flush
+  route_protocol: 100    # ip route flush proto 100
+
+# The ePDG's GTP-C restart counter (gtp.restart_counter_file in its own
+# configuration): the controller sets it on a promotion so the core sees a
+# restart. Its directory is mounted into the container.
+restart_counter: /var/lib/epdg/state/restart-counter
+
+# What the standby copies from the active node every 30 s over the pair link.
+sync:
+  paths: [/etc/default/easycore-epdg]
+  trees: [/opt/epdg/config]
+
+# Per unit: how long it may take to start and bind.
+wait: 60s

@@ -4,7 +4,7 @@ The shared high-availability controller of the Easy5GCore appliances. A pair is 
 The active node holds the product's floating service addresses and runs its services. The standby holds the same
 configuration and replicated data with its services stopped.
 
-This is a Go library. A product (EasyOpen5GS and EasyIMS, the ePDG next) links it into its agent and supplies the
+This is a Go library. A product (EasyOpen5GS, EasyIMS and the ePDG host) links it into its agent and supplies the
 parts that are specific to it: the network and service handling, and the pairing user experience. The controller, its
 rules, the database replication and the control CLI are the same everywhere.
 
@@ -26,6 +26,9 @@ go get github.com/Easy5GCore/EasyCore-HA@v0.2.0
 | `hadb` | The database role manager that implements `ha.Data`: MariaDB with GTIDs (one or several databases), MongoDB replica set `rs0` for a product that has one, the re-seed (with the product's accounts when asked) and the archive of a node's data before a re-seed replaces it. |
 | `ospfview` | Parses FRR's `show ip ospf database router json` and `network json` into the `ha.LSDB` the walk reads. |
 | `filesync` | Copies an allowlisted set of files and trees from the active to the standby over the pair link every 30 s (owners by name, deletions to a trash with a mass-delete guard, consistent SQLite snapshots, a token derived from the pair key). For a product without a database, it is the `Follow` pass. |
+| `filedata` | `ha.Data` for a product without a database: the active node serves its files on the pair link, `Follow` is one `filesync` pass. |
+| `epdg` | `ha.Network` for an ePDG host (VectorCore ePDG and AAA in Docker): floating addresses, routes, cost, units, the egress guard and the kill by cgroup, driven by one YAML file. |
+| `cmd/easycore-ha` | The ePDG pair's daemon and command line (`run`, `status`, `switchover`, `maintenance`, `release`, `promote`, `init`, `check`). Packaging: [packaging/epdg](packaging/epdg/README.md); `make epdg-dist` builds the tarball. |
 
 What stays in each product: the code that implements `ha.Network` (addresses, FRR, units, the guard rules), the pairing
 commands and the API and UI. See [docs/integration.md](docs/integration.md).

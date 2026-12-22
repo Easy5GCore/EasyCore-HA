@@ -1,0 +1,23 @@
+[Unit]
+Description=ePDG AAA (container; runs only on the active node)
+Documentation=https://github.com/Easy5GCore/EasyCore-HA
+PartOf=epdg-ha-active.target
+ConditionPathExists=/run/epdg/ha/active
+Requires=docker.service
+After=docker.service network-online.target
+
+[Service]
+# Foreground: the unit's state is the container's. The compose project, file
+# and override come from the environment file.
+Type=simple
+EnvironmentFile=/etc/default/easycore-epdg
+ExecStart=/usr/bin/docker compose -p ${EPDG_PROJECT} -f ${EPDG_COMPOSE} -f ${EPDG_COMPOSE_HA} up --no-deps --no-recreate aaa
+# Only a release uses this (the controller's kill never stops a unit while a
+# process of the slice lives).
+ExecStop=/usr/bin/docker compose -p ${EPDG_PROJECT} -f ${EPDG_COMPOSE} -f ${EPDG_COMPOSE_HA} stop -t 15 aaa
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+
+[Install]
+WantedBy=epdg-ha-active.target

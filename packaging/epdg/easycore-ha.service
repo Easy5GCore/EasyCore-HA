@@ -1,0 +1,48 @@
+[Unit]
+Description=ePDG high-availability controller (pair role from the OSPF database, heartbeats)
+Documentation=https://github.com/Easy5GCore/EasyCore-HA
+# Only a node of an HA pair has a node identity; a single node never runs it.
+ConditionPathExists=/etc/epdg/node.yaml
+Wants=network-online.target
+After=network-online.target frr.service docker.service
+# Never give up restarting: a pair without its controller cannot fail over.
+StartLimitIntervalSec=0
+
+[Service]
+# The controller tells systemd it is ready and feeds the unit watchdog
+# (WATCHDOG=1) only while its decision loop ticks, its action is inside its
+# deadline and its OSPF and health readers finish their attempts: a hung
+# controller is killed (SIGABRT, then SIGKILL after 5 s) and restarted in
+# about 15 s, resuming its role from /run. The same feed drives the softdog
+# (/dev/watchdog, 45 s): with no restarted feeder the host reboots.
+Type=notify
+NotifyAccess=main
+WatchdogSec=10s
+TimeoutAbortSec=5s
+TimeoutStartSec=30s
+# Heartbeats on UDP 7843 over the pair link and management; the control
+# socket (for the easycore-ha commands) is /run/epdg/ha/control.sock.
+# The softdog is loaded here, outside the sandbox (+), on every start:
+# Ubuntu's kernel package blacklists softdog, and systemd-modules-load
+# honours the blacklist, so a modules-load.d entry loads nothing after a
+# reboot. An explicit modprobe ignores it.
+ExecStartPre=-+/usr/sbin/modprobe softdog
+ExecStart=/usr/local/bin/easycore-ha run
+Restart=always
+RestartSec=1
+# Stopping or restarting the controller changes nothing on the host: an
+# active node keeps its addresses and services (they live under /run and in
+# epdg-ha-active.target).
+TimeoutStopSec=10
+UMask=0022
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

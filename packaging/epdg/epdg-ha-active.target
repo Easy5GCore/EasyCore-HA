@@ -1,0 +1,7 @@
+[Unit]
+Description=ePDG HA: the services of the active node
+Documentation=https://github.com/Easy5GCore/EasyCore-HA
+# The controller creates this marker when the node becomes active and removes
+# it when it stops being so; it lives under /run, so a booted node is never
+# active.
+ConditionPathExists=/run/epdg/ha/active
