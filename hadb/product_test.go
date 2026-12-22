@@ -44,10 +44,10 @@ func newIMSRig(t *testing.T) *rig {
 			{"Database": "mysql"}, {"Database": "pcscf"}, {"Database": "scscf"}},
 		"SELECT DISTINCT User AS u": {{"u": "pcscf", "h": "localhost"}, {"u": "ha_admin", "h": "192.0.2.2"},
 			{"u": "pyhss", "h": "localhost"}, {"u": "root", "h": "localhost"}, {"u": "pcscf", "h": "localhost"}},
-		"SHOW CREATE USER 'pcscf'":  {{"CREATE USER for pcscf@localhost": "CREATE USER `pcscf`@`localhost` IDENTIFIED BY PASSWORD '*AAA'"}},
-		"SHOW CREATE USER 'pyhss'":  {{"CREATE USER for pyhss@localhost": "CREATE USER `pyhss`@`localhost` IDENTIFIED BY PASSWORD '*BBB'"}},
-		"SHOW GRANTS FOR 'pcscf'":   {{"g": "GRANT USAGE ON *.* TO `pcscf`@`localhost`"}, {"g": "GRANT ALL PRIVILEGES ON `pcscf`.* TO `pcscf`@`localhost`"}},
-		"SHOW GRANTS FOR 'pyhss'":   {{"g": "GRANT ALL PRIVILEGES ON `ims_hss_db`.* TO `pyhss`@`localhost`"}},
+		"SHOW CREATE USER 'pcscf'": {{"CREATE USER for pcscf@localhost": "CREATE USER `pcscf`@`localhost` IDENTIFIED BY PASSWORD '*AAA'"}},
+		"SHOW CREATE USER 'pyhss'": {{"CREATE USER for pyhss@localhost": "CREATE USER `pyhss`@`localhost` IDENTIFIED BY PASSWORD '*BBB'"}},
+		"SHOW GRANTS FOR 'pcscf'":  {{"g": "GRANT USAGE ON *.* TO `pcscf`@`localhost`"}, {"g": "GRANT ALL PRIVILEGES ON `pcscf`.* TO `pcscf`@`localhost`"}},
+		"SHOW GRANTS FOR 'pyhss'":  {{"g": "GRANT ALL PRIVILEGES ON `ims_hss_db`.* TO `pyhss`@`localhost`"}},
 	}
 	return r
 }
