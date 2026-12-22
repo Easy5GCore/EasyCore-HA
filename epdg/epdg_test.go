@@ -523,6 +523,12 @@ func TestActivateOrderAndFiles(t *testing.T) {
 	mustBefore(t, h, "networkctl reload", "ip route replace 203.0.113.0/24 via 192.0.2.1 dev ens19 src 198.51.100.30")
 	mustBefore(t, h, "ip route replace", "systemctl start "+hanode.ActiveTarget)
 	mustBefore(t, h, "systemctl start "+hanode.ActiveTarget, "systemctl is-active epdg-main.service")
+	// Every unit is started by name, in order, the next only once the one
+	// before is up (a unit not enabled for the target still runs).
+	mustBefore(t, h, "systemctl start "+hanode.ActiveTarget, "systemctl start epdg-aaa.service")
+	mustBefore(t, h, "systemctl start epdg-aaa.service", "systemctl is-active epdg-aaa.service")
+	mustBefore(t, h, "systemctl is-active epdg-aaa.service", "systemctl start epdg-main.service")
+	mustBefore(t, h, "systemctl start epdg-main.service", "systemctl is-active epdg-main.service")
 	if !exists(h.paths.Marker) {
 		t.Error("no marker")
 	}

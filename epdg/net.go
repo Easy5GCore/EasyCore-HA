@@ -254,8 +254,8 @@ func removeIfExists(p string) error {
 
 // Activate makes the host active with the given floating cost (60000 -
 // term): the cost, the floating addresses and routes, the marker, the active
-// target, then it waits until every unit is active with its sockets bound and
-// its XDP and tcx programs attached. The controller turned the guard off just
+// target, then each unit in order, waiting until it is active with its sockets
+// bound and its XDP and tcx programs attached before the next. The controller turned the guard off just
 // before. It can be called again and again (the active node's reconcile,
 // which restores a wrong cost, a missing address or a missing route).
 func (n *Net) Activate(ctx context.Context, cost int) error {
@@ -310,7 +310,16 @@ func (n *Net) Activate(ctx context.Context, cost int) error {
 	}); err != nil {
 		return err
 	}
+	// Each unit is started here, in the configured order, and is up before
+	// the next one starts: the target alone starts only the units enabled
+	// for it, and a unit left disabled would never run.
 	for _, u := range n.cfg.Units {
+		if err := n.step(ctx, "start "+u.Name, func() error {
+			_, err := n.run.Run(ctx, "systemctl", "start", u.Name)
+			return err
+		}); err != nil {
+			return err
+		}
 		if err := n.waitUnit(ctx, u); err != nil {
 			return err
 		}

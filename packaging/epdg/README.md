@@ -18,8 +18,9 @@ its network part and `filedata` as its data part). All addresses below are docum
 | `compose.ha.yml` | The compose override: `restart: "no"`, `cgroup_parent: epdgha.slice`, and the state directory mounted read-write for the restart counter. | next to your `compose.yml` |
 | `epdg.yaml.example` | The controller's configuration (the same on both nodes). | `/etc/epdg/ha/epdg.yaml` |
 
-Enable the two services for the target and nothing else: `systemctl enable epdg-aaa.service epdg-main.service`
-(their `[Install]` is `WantedBy=epdg-ha-active.target`), and `systemctl enable easycore-ha.service`. The ePDG's own
+Enable `easycore-ha.service` and nothing else. The controller starts the target and then each configured unit by
+name, in order, so `systemctl enable epdg-aaa.service epdg-main.service` (their `[Install]` is
+`WantedBy=epdg-ha-active.target`) is optional; never enable them for `multi-user.target`. The ePDG's own
 compose service that starts the containers at boot must be disabled on both nodes: the controller is the only thing
 that starts them.
 
