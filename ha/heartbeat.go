@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/Easy5GCore/EasyCore-HA/hanode"
 )
@@ -81,6 +82,12 @@ type Heartbeat struct {
 	MaintVer uint64 `json:"maint_ver"`
 	// GTPCRestart are the sender's current GTP-C restart counters by NF.
 	GTPCRestart map[string]uint8 `json:"gtpc_restart,omitempty"`
+	// Watchdog, Stall and Doing are only shown on the other node's page
+	// (its Nodes card); no decision reads them. A peer that sends no
+	// Watchdog is older and reports none of the three.
+	Watchdog *WatchdogStatus `json:"wd,omitempty"`
+	Stall    float64         `json:"stall,omitempty"` // MaxStall, in seconds
+	Doing    string          `json:"doing,omitempty"` // the action in progress, or the controller's detail
 }
 
 var (
@@ -95,9 +102,27 @@ func seal(key []byte, hb Heartbeat) ([]byte, error) {
 	hb.Health.Detail = cut(hb.Health.Detail, 80)
 	hb.Health.Failing = cutList(hb.Health.Failing, 4, 32)
 	hb.Health.Invariants = cutList(hb.Health.Invariants, 2, 48)
+	if hb.Watchdog != nil {
+		w := *hb.Watchdog
+		w.Starved, w.Softdog = cut(w.Starved, 48), cut(w.Softdog, 16)
+		hb.Watchdog = &w
+	}
+	hb.Stall = math.Round(hb.Stall*100) / 100
+	hb.Doing = cut(hb.Doing, 72)
 	payload, err := json.Marshal(hb)
 	if err != nil {
 		return nil, err
+	}
+	// The display-only fields give way first when the datagram is too big
+	// (long health texts): the doing text, then the watchdog and stall.
+	for _, drop := range []func(){func() { hb.Doing = "" }, func() { hb.Watchdog, hb.Stall = nil, 0 }} {
+		if wireHeader+len(payload) <= maxHeartbeat {
+			break
+		}
+		drop()
+		if payload, err = json.Marshal(hb); err != nil {
+			return nil, err
+		}
 	}
 	out := make([]byte, 0, wireHeader+len(payload))
 	out = append(out, wireMagic...)

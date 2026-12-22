@@ -299,6 +299,11 @@ type PeerView struct {
 	TransitBFD bool   `json:"transit_bfd"`
 	// NeedReseed is the peer's open re-seed request (0: none).
 	NeedReseed uint64 `json:"need_reseed,omitempty"`
+	// Watchdog, MaxStall and Doing as the peer reports them, for its page
+	// (nil Watchdog: an older peer that reports none of the three).
+	Watchdog *WatchdogStatus `json:"watchdog,omitempty"`
+	MaxStall float64         `json:"max_stall_s,omitempty"`
+	Doing    string          `json:"doing,omitempty"`
 }
 
 // Transition is one role change.
