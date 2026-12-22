@@ -26,7 +26,8 @@ db := hadb.New(node, hadb.Deps{
 `hadb.SecretStore` is a two-method interface (`Put`, `Get`) that the product passes in. The module does not depend on
 any secret store implementation. Logging uses `log/slog`; pass a `*slog.Logger` in `ha.Config.Log` and `hadb.Deps.Log`.
 
-A product without a database implements `ha.Data` with `filesync` (see [filesync.md](filesync.md)).
+A product without a database implements `ha.Data` with `filesync` (see [filesync.md](filesync.md)); a product with one
+can run `filesync` beside it for files (voicemail, SQLite stores).
 
 ## 3. Build and run the controller
 
@@ -47,9 +48,27 @@ side.
 
 ## Paths and names
 
-Version 0.1.0 keeps the file locations and unit names it was extracted with (`/etc/easyopen5gs/...`,
-`/var/lib/easyopen5gs/ha/...`, `easyopen5gs-ha-*`) as constants in `ha`, `hanode`, `hadb` and `hactl`, so a product
-already deployed upgrades in place. They become configurable when a second product links the module.
+Every path, unit and database name comes from the product. Call `hanode.Configure` once at start, before anything
+reads a path, from an `init` function of a package that every package using the module imports:
+
+```go
+func init() {
+    if err := hanode.Configure(hanode.Product{
+        Name:         "easyims",                 // /etc/easyims, /var/lib/easyims, /run/easyims, easyims-ha-*.
+        Display:      "EasyIMS",                 // texts written into files
+        Databases:    []string{"easyims", "pcscf", "scscf"}, // re-seed and archive dumps, app database first
+        Mongo:        false,                     // MariaDB alone
+        CopyAccounts: true,                      // a re-seed copies the accounts of these databases
+    }); err != nil {
+        panic(err)
+    }
+}
+```
+
+The default product is EasyOpen5GS with the exact paths of v0.1.0 (`/etc/easyopen5gs/...`,
+`/var/lib/easyopen5gs/ha/...`, `easyopen5gs-ha-*`, the same identity hash), so a pair deployed with v0.1.0 upgrades in
+place. `Mongo` false leaves MongoDB out of every step (promotion, replication, re-seed, archive, write probe, the
+database drop-ins). `RestartCounters` false turns the GTP-C restart counters off.
 
 ## Versioning
 

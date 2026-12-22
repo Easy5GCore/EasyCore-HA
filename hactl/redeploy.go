@@ -4,22 +4,32 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Easy5GCore/EasyCore-HA/hanode"
 	"os"
 	"path/filepath"
 	"time"
 )
 
-// A redeploy request is how the pairing commands (easyopen5gs-agent ha, as
-// root) ask the API for the product's normal core deployment: a node that
+// A redeploy request is how the pairing commands (<product>-agent ha, as
+// root) ask the API for the product's normal deployment: a node that
 // joins or leaves a pair renders its files differently (the floating
 // addresses move to /run, the services move into the active target, the NFs
 // read their own MongoDB directly), and only the API deploys. The API takes
 // the request when it starts in normal mode, deploys the plan in force and
 // reports in the status file; the command waits for that report.
-const (
-	RedeployRequestFile = "/var/lib/easyopen5gs/ha-redeploy.json"
-	RedeployStatusFile  = "/var/lib/easyopen5gs/ha-redeploy.status.json"
+// The files are named after the product (/var/lib/<product>/...).
+var (
+	RedeployRequestFile string
+	RedeployStatusFile  string
 )
+
+func init() {
+	hanode.OnConfigure(func(p hanode.Product) {
+		RedeployRequestFile = "/var/lib/" + p.Name + "/ha-redeploy.json"
+		RedeployStatusFile = "/var/lib/" + p.Name + "/ha-redeploy.status.json"
+		ControlSocket = hanode.RunDir + "/control.sock"
+	})
+}
 
 // RedeployRequest is the request file.
 type RedeployRequest struct {

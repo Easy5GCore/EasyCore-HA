@@ -21,8 +21,9 @@ import (
 	"github.com/Easy5GCore/EasyCore-HA/hanode"
 )
 
-// ControlSocket is the controller's control socket (HTTP over a unix socket).
-const ControlSocket = hanode.RunDir + "/control.sock"
+// ControlSocket is the controller's control socket (HTTP over a unix socket):
+// <run dir>/control.sock, set from the product (redeploy.go).
+var ControlSocket string
 
 // ErrNoController means the control socket does not answer: the controller is
 // not running.

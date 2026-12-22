@@ -18,20 +18,25 @@ const (
 	// WireGuardPort is the UDP port both nodes listen on for the pair
 	// link. The firewall opens it only to the peer's transit address.
 	WireGuardPort = 51844
-	// ConfigDir holds the pair's local secrets (root only).
-	ConfigDir = "/etc/easyopen5gs/ha"
+)
+
+// Product-named paths of the pair (product.go).
+var (
+	// ConfigDir holds the pair's local secrets (root only): /etc/<product>/ha.
+	ConfigDir string
 	// WireGuardKeyFile is this node's WireGuard private key. It is created
 	// at pairing and never leaves the node. networkd reads it by path as
-	// the user systemd-network, which cannot enter /etc/easyopen5gs: it
+	// the user systemd-network, which cannot enter /etc/<product>: it
 	// lives beside the networkd files (root:systemd-network 0640), under a
-	// name the network changes never manage.
-	WireGuardKeyFile = "/etc/systemd/network/easyopen5gs-ha0.key"
+	// name the network changes never manage
+	// (/etc/systemd/network/<product>-ha0.key).
+	WireGuardKeyFile string
 	// ActiveTargetWants is where the HA-managed units are linked to the
 	// active target.
-	ActiveTargetWants = "/etc/systemd/system/" + ActiveTarget + ".wants"
+	ActiveTargetWants string
 	// AppliedFile records the role the network was last made to match, so
 	// a later deployment renders FRR for the same role and cost.
-	AppliedFile = RunDir + "/applied.json"
+	AppliedFile string
 )
 
 // Applied is what the network was last made to match (AppliedFile).

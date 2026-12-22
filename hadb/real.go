@@ -109,7 +109,7 @@ func (m *mongoClients) client(addr string) (*mongo.Client, error) {
 		return c, nil
 	}
 	c, err := mongo.Connect(options.Client().ApplyURI("mongodb://" + addr + "/?directConnection=true").
-		SetServerSelectionTimeout(5 * time.Second).SetConnectTimeout(5 * time.Second).SetAppName("easyopen5gs-ha"))
+		SetServerSelectionTimeout(5 * time.Second).SetConnectTimeout(5 * time.Second).SetAppName(appName))
 	if err != nil {
 		return nil, err
 	}

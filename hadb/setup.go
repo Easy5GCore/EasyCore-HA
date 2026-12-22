@@ -11,12 +11,10 @@ import (
 	"strings"
 )
 
-// Paths of the files an HA node renders.
+// Paths of the files an HA node renders (the product-named ones are in
+// product.go).
 const (
-	MariaDBDropInPath   = "/etc/mysql/mariadb.conf.d/70-easyopen5gs-ha.cnf"
 	MongodConfPath      = "/etc/mongod.conf"
-	MariaDBUnitDropIn   = "/etc/systemd/system/mariadb.service.d/10-easyopen5gs-ha.conf"
-	MongodUnitDropIn    = "/etc/systemd/system/mongod.service.d/10-easyopen5gs-ha.conf"
 	mariadbUnit, mongod = "mariadb.service", "mongod.service"
 )
 
@@ -39,7 +37,7 @@ const ReplicaNetTimeout = 10
 // node. A single node never gets this file.
 func (db *DB) RenderMariaDBDropIn() string {
 	var b strings.Builder
-	b.WriteString("# Managed by EasyOpen5GS high availability: this file is rewritten.\n")
+	b.WriteString("# Managed by " + display + " high availability: this file is rewritten.\n")
 	b.WriteString("# Put local settings in a file that sorts later, such as 80-local.cnf.\n")
 	b.WriteString("[mysqld]\n")
 	fmt.Fprintf(&b, "server_id = %d\n", db.serverID())
@@ -66,7 +64,7 @@ func (db *DB) RenderMariaDBDropIn() string {
 // its next restart: its web UI could not sign anyone in.
 func (db *DB) RenderMariaDBReleased() string {
 	var b strings.Builder
-	b.WriteString("# Written by EasyOpen5GS when this node left its high-availability pair.\n")
+	b.WriteString("# Written by " + display + " when this node left its high-availability pair.\n")
 	b.WriteString("# A new pairing rewrites it; local settings go in a file that sorts later.\n")
 	b.WriteString("[mysqld]\n")
 	fmt.Fprintf(&b, "server_id = %d\n", db.serverID())
@@ -84,7 +82,7 @@ func (db *DB) RenderMariaDBReleased() string {
 // plus the replica set name and the pair link address.
 func (db *DB) RenderMongodConf() string {
 	var b strings.Builder
-	b.WriteString("# Managed by EasyOpen5GS (high availability). Do not edit.\n")
+	b.WriteString("# Managed by " + display + " (high availability). Do not edit.\n")
 	fmt.Fprintf(&b, "storage:\n  dbPath: %s\n\n", db.d.MongoDBPath)
 	b.WriteString("systemLog:\n  destination: file\n  logAppend: true\n  path: /var/log/mongodb/mongod.log\n\n")
 	fmt.Fprintf(&b, "net:\n  port: %d\n  bindIp: 127.0.0.1,%s\n\n", MongoPort, db.node.Link)
@@ -96,7 +94,7 @@ func (db *DB) RenderMongodConf() string {
 // renderUnitDropIn holds a database unit back until the pair link address
 // exists (both servers bind to it).
 func (db *DB) renderUnitDropIn() string {
-	return fmt.Sprintf(`# Managed by EasyOpen5GS (high availability). Do not edit.
+	return fmt.Sprintf(`# Managed by `+display+` (high availability). Do not edit.
 [Service]
 ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do ip -4 -o addr show | grep -q " %s/" && exit 0; sleep 1; done; echo "the pair link address %s is not up" >&2; exit 1'
 `, db.node.Link, db.node.Link)
@@ -121,13 +119,14 @@ func (db *DB) Install(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	g1, err := db.installMongodConf(write)
-	if err != nil {
-		return false, err
-	}
-	g2, err := write(MongodUnitDropIn, db.renderUnitDropIn(), 0o644)
-	if err != nil {
-		return false, err
+	var g1, g2 bool
+	if db.mongo {
+		if g1, err = db.installMongodConf(write); err != nil {
+			return false, err
+		}
+		if g2, err = write(MongodUnitDropIn, db.renderUnitDropIn(), 0o644); err != nil {
+			return false, err
+		}
 	}
 	if m2 || g2 {
 		if err := h.Systemctl(ctx, "daemon-reload", ""); err != nil {
@@ -164,13 +163,19 @@ func (db *DB) Release(ctx context.Context) error {
 	if _, err := h.WriteFile(MariaDBDropInPath, []byte(db.RenderMariaDBReleased()), 0o644); err != nil {
 		return err
 	}
-	if err := db.releaseMongo(ctx); err != nil {
-		return fmt.Errorf("mongodb: %w", err)
+	if db.mongo {
+		if err := db.releaseMongo(ctx); err != nil {
+			return fmt.Errorf("mongodb: %w", err)
+		}
 	}
 	// The units' link wait is set aside as *.old (systemd reads *.conf
 	// only; a new pairing writes it again), never deleted.
 	reload := false
-	for _, p := range []string{MariaDBUnitDropIn, MongodUnitDropIn} {
+	dropins := []string{MariaDBUnitDropIn}
+	if db.mongo {
+		dropins = append(dropins, MongodUnitDropIn)
+	}
+	for _, p := range dropins {
 		if h.Exists(p) {
 			if err := h.Rename(p, p+".old"); err != nil {
 				return err
@@ -182,6 +187,9 @@ func (db *DB) Release(ctx context.Context) error {
 		if err := h.Systemctl(ctx, "daemon-reload", ""); err != nil {
 			return err
 		}
+	}
+	if !db.mongo {
+		return nil
 	}
 	cur, err := h.ReadFile(MongodConfPath)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -269,7 +277,7 @@ func (db *DB) EnsureSecrets(ctx context.Context) error {
 			}
 		}
 		if db.d.Store != nil {
-			if _, err := db.d.Store.Put(ctx, "ha."+name, v, "EasyOpen5GS high availability: MariaDB "+strings.TrimPrefix(name, "mariadb-")+" password"); err != nil {
+			if _, err := db.d.Store.Put(ctx, "ha."+name, v, display+" high availability: MariaDB "+strings.TrimPrefix(name, "mariadb-")+" password"); err != nil {
 				return err
 			}
 		}
@@ -291,6 +299,12 @@ func (db *DB) ProvisionUsers(ctx context.Context) error {
 	}
 	host := sqlQuote(db.node.Peer.Link.String())
 	acct := func(user string) string { return sqlQuote(user) + "@" + host }
+	grantAdmin := "GRANT ALL PRIVILEGES ON *.* TO " + acct(AdminUser)
+	if db.accounts {
+		// The re-seed copies the product's accounts to the peer: their
+		// grants need the grant option.
+		grantAdmin += " WITH GRANT OPTION"
+	}
 	return db.d.Local.Exec(ctx,
 		"SET SESSION sql_log_bin=0",
 		"CREATE USER IF NOT EXISTS "+acct(ReplUser)+" IDENTIFIED BY "+sqlQuote(repl),
@@ -298,6 +312,6 @@ func (db *DB) ProvisionUsers(ctx context.Context) error {
 		"GRANT REPLICATION SLAVE ON *.* TO "+acct(ReplUser),
 		"CREATE USER IF NOT EXISTS "+acct(AdminUser)+" IDENTIFIED BY "+sqlQuote(admin),
 		"ALTER USER "+acct(AdminUser)+" IDENTIFIED BY "+sqlQuote(admin),
-		"GRANT ALL PRIVILEGES ON *.* TO "+acct(AdminUser),
+		grantAdmin,
 	)
 }

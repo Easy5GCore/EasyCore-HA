@@ -400,6 +400,9 @@ func isReleased(cfg bson.M) bool {
 // from scratch. It returns the archive, or "" when there was nothing to
 // set aside.
 func (db *DB) SetAsideReleased(ctx context.Context) (string, error) {
+	if !db.mongo {
+		return "", nil
+	}
 	cfg, err := db.getConfig(ctx, localMongo())
 	// A fresh install runs mongod standalone (NoReplicationEnabled), and a
 	// set that was never initiated has no config: neither was released.

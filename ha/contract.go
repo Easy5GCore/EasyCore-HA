@@ -1,7 +1,8 @@
-// Package ha is the high-availability controller of an EasyOpen5GS pair: two
-// VMs, one active and one standby. The active node holds the core's floating
-// service /32s and runs the core; the standby holds the same configuration and
-// replicated data with its services stopped and no service addresses.
+// Package ha is the high-availability controller of an Easy5GCore appliance
+// pair: two VMs, one active and one standby. The active node holds the
+// product's floating service /32s and runs its services; the standby holds the
+// same configuration and replicated data with its services stopped and no
+// service addresses.
 //
 // There is no fencing: nothing in the pair reaches a hypervisor. Split brain
 // is prevented inside each VM: a node promotes only when the
@@ -180,13 +181,13 @@ type Actions struct {
 }
 
 // StatusFile is where the controller publishes this node's view every second
-// (written atomically). The API reads it to choose between the normal and the
-// standby mode; a missing or stale file (older than StatusStale) on a paired
-// node means "not active".
-const (
-	StatusFile  = "/run/easyopen5gs/ha/status.json"
-	StatusStale = 5 * time.Second
-)
+// (written atomically; <run dir>/status.json, set from the product). The API
+// reads it to choose between the normal and the standby mode; a missing or
+// stale file (older than StatusStale) on a paired node means "not active".
+var StatusFile string
+
+// StatusStale is the age at which a published status no longer counts.
+const StatusStale = 5 * time.Second
 
 // Status is the controller's published view.
 type Status struct {

@@ -4,7 +4,7 @@ The shared high-availability controller of the Easy5GCore appliances. A pair is 
 The active node holds the product's floating service addresses and runs its services. The standby holds the same
 configuration and replicated data with its services stopped.
 
-This is a Go library. A product (EasyOpen5GS today, EasyIMS and the ePDG next) links it into its agent and supplies the
+This is a Go library. A product (EasyOpen5GS and EasyIMS, the ePDG next) links it into its agent and supplies the
 parts that are specific to it: the network and service handling, and the pairing user experience. The controller, its
 rules, the database replication and the control CLI are the same everywhere.
 
@@ -13,7 +13,7 @@ the OSPF link-state database, as the routers see it, shows no other routed holde
 active node that is outranked, isolated or unhealthy gives the service up by itself.
 
 ```
-go get github.com/Easy5GCore/EasyCore-HA@v0.1.0
+go get github.com/Easy5GCore/EasyCore-HA@v0.2.0
 ```
 
 ## Packages
@@ -21,11 +21,11 @@ go get github.com/Easy5GCore/EasyCore-HA@v0.1.0
 | Package | What it holds |
 | --- | --- |
 | `ha` | The controller: decision rules, heartbeat, term and state, the control socket, the supervisor that feeds the watchdogs, the egress guard contract, alerts and the OSPF walk (`Assess`). |
-| `hanode` | A node's own identity (`node.yaml`: role letter a or b, link addresses) and the link address helpers. Never read from the replicated database. |
+| `hanode` | A node's own identity (`node.yaml`: role letter a or b, link addresses), the link address helpers and the product that names every path (`Configure`). Never read from the replicated database. |
 | `hactl` | The client side of the control socket: status, switchover, forced promote or release, maintenance, redeploy requests. |
-| `hadb` | The database role manager that implements `ha.Data`: MariaDB with GTIDs, MongoDB replica set `rs0`, the re-seed and the archive of a node's data before a re-seed replaces it. |
+| `hadb` | The database role manager that implements `ha.Data`: MariaDB with GTIDs (one or several databases), MongoDB replica set `rs0` for a product that has one, the re-seed (with the product's accounts when asked) and the archive of a node's data before a re-seed replaces it. |
 | `ospfview` | Parses FRR's `show ip ospf database router json` and `network json` into the `ha.LSDB` the walk reads. |
-| `filesync` | Copies an allowlisted set of files from the active to the standby over the pair link every 30 s. For a product without a database, it is the `Follow` pass. |
+| `filesync` | Copies an allowlisted set of files and trees from the active to the standby over the pair link every 30 s (owners by name, deletions to a trash with a mass-delete guard, consistent SQLite snapshots, a token derived from the pair key). For a product without a database, it is the `Follow` pass. |
 
 What stays in each product: the code that implements `ha.Network` (addresses, FRR, units, the guard rules), the pairing
 commands and the API and UI. See [docs/integration.md](docs/integration.md).

@@ -11,11 +11,6 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-// ArchiveDir keeps what a re-seed replaced: one directory per archive
-// (UTC time), with mariadb.sql (a consistent dump of the app database),
-// mongodb/ (mongod's data directory, moved aside) and REASON.
-const ArchiveDir = "/var/lib/easyopen5gs/ha/archive"
-
 // ArchiveKeep is how many archives are kept (the oldest go first).
 const ArchiveKeep = 3
 
@@ -27,12 +22,22 @@ const ArchiveKeep = 3
 // then asks for no re-seed.
 func (db *DB) Archive(ctx context.Context, reason string) (string, error) {
 	h := db.d.Host
-	hp, err := db.hello(ctx, db.peerMongo())
-	if err != nil {
-		return "", fmt.Errorf("the peer's MongoDB does not answer: %w", err)
+	if db.mongo {
+		hp, err := db.hello(ctx, db.peerMongo())
+		if err != nil {
+			return "", fmt.Errorf("the peer's MongoDB does not answer: %w", err)
+		}
+		if !asBool(hp["isWritablePrimary"]) || asStr(hp["setName"]) != ReplSet {
+			return "", fmt.Errorf("the peer's MongoDB is not the writable primary of %s: nothing is set aside", ReplSet)
+		}
+	} else if err := db.peerWritable(ctx); err != nil {
+		// MariaDB alone: the peer must be the writable primary, never
+		// with the only good copy at stake.
+		return "", err
 	}
-	if !asBool(hp["isWritablePrimary"]) || asStr(hp["setName"]) != ReplSet {
-		return "", fmt.Errorf("the peer's MongoDB is not the writable primary of %s: nothing is set aside", ReplSet)
+	dbs, err := db.dumpDatabases(ctx)
+	if err != nil {
+		return "", err
 	}
 	dir := filepath.Join(ArchiveDir, db.d.Now().UTC().Format("20060102T150405Z"))
 	if err := h.MkdirAll(dir); err != nil {
@@ -44,8 +49,9 @@ func (db *DB) Archive(ctx context.Context, reason string) (string, error) {
 	dump := Command{Name: "mariadb-dump", Args: []string{
 		"--socket=/run/mysqld/mysqld.sock", "--user=root",
 		"--single-transaction", "--gtid", "--routines", "--events", "--triggers", "--hex-blob",
-		"--databases", AppDatabase,
+		"--databases",
 	}}
+	dump.Args = append(dump.Args, dbs...)
 	if err := h.ToFile(ctx, dump, filepath.Join(dir, "mariadb.sql")); err != nil {
 		return "", fmt.Errorf("mariadb dump: %w", err)
 	}
@@ -59,8 +65,10 @@ func (db *DB) Archive(ctx context.Context, reason string) (string, error) {
 	if err := db.d.Local.Exec(ctx, "STOP REPLICA", "RESET REPLICA ALL"); err != nil {
 		return "", fmt.Errorf("mariadb: stop replicating before the re-seed: %w", err)
 	}
-	if err := db.archiveMongo(ctx, filepath.Join(dir, "mongodb")); err != nil {
-		return "", fmt.Errorf("mongodb: %w", err)
+	if db.mongo {
+		if err := db.archiveMongo(ctx, filepath.Join(dir, "mongodb")); err != nil {
+			return "", fmt.Errorf("mongodb: %w", err)
+		}
 	}
 	db.prune()
 	db.log.Warn("archived this node's data before a re-seed", "dir", dir, "reason", reason)
@@ -113,9 +121,6 @@ func (db *DB) prune() {
 	}
 }
 
-// ProbeCollection is the write probe's collection (admin database).
-const ProbeCollection = "easyopen5gs_ha_probe"
-
 // Probe is the active node's write probe: a journaled upsert into MongoDB
 // and a row into MariaDB, bounded by ctx.
 func (db *DB) Probe(ctx context.Context) error {
@@ -124,6 +129,9 @@ func (db *DB) Probe(ctx context.Context) error {
 		"CREATE TABLE IF NOT EXISTS "+AppDatabase+".ha_probe (id TINYINT PRIMARY KEY, at DATETIME(3) NOT NULL)",
 		fmt.Sprintf("REPLACE INTO %s.ha_probe (id, at) VALUES (1, %s)", AppDatabase, sqlQuote(now.Format("2006-01-02 15:04:05.000")))); err != nil {
 		return fmt.Errorf("mariadb: %w", err)
+	}
+	if !db.mongo {
+		return nil
 	}
 	r, err := db.run(ctx, localMongo(), bson.D{
 		{Key: "update", Value: ProbeCollection},

@@ -30,6 +30,9 @@ func (db *DB) Enforce(ctx context.Context, role ha.Role) ([]string, error) {
 		} else if did {
 			changed = append(changed, "MariaDB read_only turned OFF (it was ON, e.g. after a MariaDB restart)")
 		}
+		if !db.mongo {
+			break
+		}
 		if what, err := db.mongoKeepPrimary(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("mongodb: %w", err))
 		} else if what != "" {

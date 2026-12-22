@@ -30,6 +30,7 @@ func testNode(id hanode.ID) hanode.Node {
 type fakeSQL struct {
 	log     []string
 	answers map[string][]Row // statement prefix -> rows (successive calls pop)
+	multi   map[string][]Row // statement prefix -> every row, on each call
 	failOn  string
 	closed  bool
 }
@@ -46,6 +47,11 @@ func (f *fakeSQL) Exec(_ context.Context, stmts ...string) error {
 
 func (f *fakeSQL) Query(_ context.Context, stmt string) ([]Row, error) {
 	f.log = append(f.log, stmt)
+	for p, rows := range f.multi {
+		if strings.HasPrefix(stmt, p) {
+			return rows, nil
+		}
+	}
 	for p, rows := range f.answers {
 		if strings.HasPrefix(stmt, p) {
 			if len(rows) > 1 {
