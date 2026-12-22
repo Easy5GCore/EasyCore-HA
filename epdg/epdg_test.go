@@ -705,6 +705,37 @@ func TestKillWithAStuckProcessStopsNothingButFreesTheAddresses(t *testing.T) {
 	}
 }
 
+// TestKillFreesTheAddressesBeforeAStuckProcessDies: a process that does not
+// die must not keep the floating addresses (and their OSPF stubs) on this
+// node: the peer could not take over. The addresses and routes come off
+// after a short wait; the units are still never stopped.
+func TestKillFreesTheAddressesBeforeAStuckProcessDies(t *testing.T) {
+	h, n := newHost(t)
+	if err := n.Activate(t.Context(), 59998); err != nil {
+		t.Fatal(err)
+	}
+	old := killFirstWait
+	killFirstWait = 60 * time.Millisecond
+	t.Cleanup(func() { killFirstWait = old })
+	h.stuck, h.noStop = true, true
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	n.sleep = func(c context.Context, d time.Duration) { h.sleep(c, d); time.Sleep(5 * time.Millisecond) }
+	h.reset()
+	if err := n.Kill(ctx); err == nil {
+		t.Fatal("a kill that did not empty the slice succeeded")
+	}
+	if exists(n.DropinPath()) {
+		t.Error("the floating-address drop-in is still there")
+	}
+	if h.index("ip route del") < 0 && h.index("ip -4 route del") < 0 {
+		t.Errorf("no route removed:\n%s", strings.Join(h.events, "\n"))
+	}
+	if h.count("systemctl stop") != 0 {
+		t.Errorf("stopped a unit with a live process: %v", h.events)
+	}
+}
+
 func TestStandbyKillsFirstWhenTheSliceIsPopulated(t *testing.T) {
 	h, n := newHost(t)
 	ctx := t.Context()

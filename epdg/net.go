@@ -918,13 +918,13 @@ func (n *Net) Kill(ctx context.Context) error {
 	})) {
 		return errors.Join(errs...)
 	}
-	if werr := n.waitEmpty(ctx); werr != nil {
-		errs = append(errs, werr)
-	} else {
-		emptied = true
-	}
-	// The address and route removal does not wait for a stuck process: the
-	// guard is on and the peer needs the addresses gone.
+	// The address and route removal does not wait long for a stuck
+	// process: while the floating addresses stay, OSPF announces them and
+	// the peer cannot take over. A short wait first (SIGKILL is quick), the
+	// rest after the addresses are gone.
+	wctx, wcancel := context.WithTimeout(ctx, killFirstWait)
+	emptied = n.waitEmpty(wctx) == nil
+	wcancel()
 	if !keep(n.removeRoutes(ctx)) {
 		return errors.Join(errs...)
 	}
@@ -947,13 +947,20 @@ func (n *Net) Kill(ctx context.Context) error {
 		}
 		n.sleep(ctx, 200*time.Millisecond)
 	}
-	if emptied {
-		if err := n.resetUnits(ctx); err != nil {
-			errs = append(errs, err)
+	if !emptied {
+		if werr := n.waitEmpty(ctx); werr != nil {
+			return errors.Join(append(errs, werr)...)
 		}
+	}
+	if err := n.resetUnits(ctx); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }
+
+// killFirstWait bounds Kill's wait for the slice to empty before the
+// floating addresses come off.
+var killFirstWait = 3 * time.Second
 
 // waitEmpty waits until the slice's cgroup.events says populated 0 (bounded
 // by ctx).
