@@ -16,6 +16,24 @@ active node that is outranked, isolated or unhealthy gives the service up by its
 go get github.com/Easy5GCore/EasyCore-HA@v0.1.0
 ```
 
+## The EasyCore cluster
+
+EasyCore deploys as one cluster of four pairs on eight hosts: the EasyOpen5GS core, EasyIMS, the ePDG and EasyDNS. All
+four use this controller. Every EasyCore repository shows the same two diagrams.
+
+**L3 logical.** Every service is a /32 on a dummy interface, announced over OSPF, and the /32s float on the active node
+of each pair. Inside each pair, ha0 is a WireGuard link (UDP 51844) that carries the heartbeat (UDP 7843, also sent
+over the management network) and the replication or file sync.
+
+![HA L3 logical: four active/standby pairs, ha0, heartbeat and replication in each](docs/images/architecture/ha-l3-logical.png)
+
+**L3 physical.** Every host has a management NIC and a transit NIC.
+
+![HA L3 physical: eight hosts, each with a management NIC and a transit NIC](docs/images/architecture/ha-l3-physical.png)
+
+The diagrams are generated and checked in
+[EasyOpen5GS](https://github.com/Easy5GCore/EasyOpen5GS/blob/main/docs/diagrams/README.md).
+
 ## Packages
 
 | Package | What it holds |
