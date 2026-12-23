@@ -54,6 +54,23 @@ through any interface but `lo`), has no marker, drop-in, address or route, an em
 `sync.paths` and `sync.trees` from the active node every 30 seconds over the pair link (TCP 7845, authenticated with a
 token derived from the pair key, served only while the node is active).
 
+## The public role
+
+Both nodes answer `GET http://<management>:7846/ha/role` (read-only, no sign-in) with the node's role and the pair's
+shape, for the cluster view of the other appliances (EasyOpen5GS draws the ePDG pair from it):
+
+```json
+{"product": "epdg", "version": "v0.3.0", "paired": true, "term": 2, "maintenance": false, "healthy": true,
+ "alerts": 0, "floating": ["203.0.113.10", "203.0.113.11"], "updated": "2026-12-23T00:30:00Z",
+ "node": "b", "hostname": "epdg-b", "role": "active", "management": "192.0.2.12", "transit": "198.51.100.12",
+ "loopback": "203.0.113.12", "link": "203.0.113.2",
+ "peer": {"node": "a", "hostname": "epdg-a", "role": "standby", "management": "192.0.2.11", "transit": "198.51.100.11",
+          "loopback": "203.0.113.11", "link": "203.0.113.1", "lost": false, "silent_seconds": 0.4}}
+```
+
+It carries no key, token or MAC address and changes nothing. `role_listen` in `epdg.yaml` moves it (`host:port`) or
+turns it off (`off`). Allow TCP 7846 on the management interface from the hosts that read it.
+
 ## Pairing two nodes
 
 The pair link `ha0` (WireGuard, MTU low enough for the transit path) is the deployer's. On each node:

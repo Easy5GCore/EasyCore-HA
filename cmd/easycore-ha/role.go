@@ -1,0 +1,151 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"time"
+
+	"github.com/Easy5GCore/EasyCore-HA/epdg"
+	"github.com/Easy5GCore/EasyCore-HA/ha"
+	"github.com/Easy5GCore/EasyCore-HA/hanode"
+)
+
+// rolePort is the default TCP port of the public read-only role
+// (heartbeats use UDP 7843, the file sync TCP 7844/7845).
+const rolePort = 7846
+
+// roleNode is one node of the pair as the role reports it.
+type roleNode struct {
+	Node       string `json:"node"`
+	Hostname   string `json:"hostname"`
+	Role       string `json:"role"`
+	Management string `json:"management"`
+	Transit    string `json:"transit"`
+	Loopback   string `json:"loopback"`
+	Link       string `json:"link"`
+}
+
+// rolePeer is the peer as this node sees it.
+type rolePeer struct {
+	roleNode
+	Lost          bool    `json:"lost"`
+	SilentSeconds float64 `json:"silent_seconds"`
+}
+
+// roleInfo is GET /ha/role: who this node is, its role and the pair's
+// floating set, for the cluster view of the other appliances. It carries
+// nothing secret (no keys, no MACs) and changes nothing.
+type roleInfo struct {
+	Product     string    `json:"product"`
+	Version     string    `json:"version"`
+	Paired      bool      `json:"paired"`
+	Term        uint64    `json:"term"`
+	Maintenance bool      `json:"maintenance"`
+	Healthy     bool      `json:"healthy"`
+	Detail      string    `json:"detail,omitempty"`
+	Alerts      int       `json:"alerts"`
+	Floating    []string  `json:"floating"`
+	Updated     time.Time `json:"updated"`
+	roleNode
+	Peer rolePeer `json:"peer"`
+}
+
+func addr(a netip.Addr) string {
+	if !a.IsValid() {
+		return ""
+	}
+	return a.String()
+}
+
+// roleOf builds the answer from the controller's status.
+func roleOf(st ha.Status, node hanode.Node, floating []string, now time.Time) roleInfo {
+	silent := 0.0
+	if seen := latest(st.Peer.SeenLink, st.Peer.SeenMgmt); !seen.IsZero() {
+		silent = now.Sub(seen).Round(100 * time.Millisecond).Seconds()
+	}
+	if floating == nil {
+		floating = []string{}
+	}
+	return roleInfo{
+		Product: "epdg", Version: version, Paired: true, Term: st.Term, Maintenance: st.Maintenance,
+		Healthy: st.Health.OK, Detail: st.Health.Detail, Alerts: len(st.Alerts), Floating: floating, Updated: st.Updated,
+		roleNode: roleNode{Node: string(node.ID), Hostname: node.Hostname, Role: string(st.Role),
+			Management: addr(node.Management), Transit: addr(node.Transit), Loopback: addr(node.Loopback), Link: addr(node.Link)},
+		Peer: rolePeer{roleNode: roleNode{Node: string(node.Peer.ID), Hostname: node.Peer.Hostname, Role: string(st.Peer.Role),
+			Management: addr(node.Peer.Management), Transit: addr(node.Peer.Transit), Loopback: addr(node.Peer.Loopback), Link: addr(node.Peer.Link)},
+			Lost: st.Peer.Lost, SilentSeconds: silent},
+	}
+}
+
+func latest(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// roleHandler answers GET /ha/role (and HEAD); anything else is 404/405.
+func roleHandler(status func() ha.Status, node hanode.Node, floating []string) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ha/role", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(roleOf(status(), node, floating, time.Now()))
+	})
+	return mux
+}
+
+// roleListen is where the role answers: the configured address, or the
+// node's management address on rolePort; "" when turned off.
+func roleListen(cfg *epdg.Config, node hanode.Node) string {
+	switch cfg.RoleListen {
+	case "off":
+		return ""
+	case "":
+		if !node.Management.IsValid() {
+			return ""
+		}
+		return net.JoinHostPort(node.Management.String(), strconv.Itoa(rolePort))
+	}
+	return cfg.RoleListen
+}
+
+// serveRole runs the role server until ctx ends. A failure to listen is
+// logged, never fatal: the pair works without it.
+func serveRole(ctx context.Context, listen string, h http.Handler, log *slog.Logger) {
+	if listen == "" {
+		return
+	}
+	srv := &http.Server{Addr: listen, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(sctx)
+	}()
+	log.Info("serving the public role", "listen", listen, "path", "/ha/role")
+	for ctx.Err() == nil {
+		err := srv.ListenAndServe()
+		if errors.Is(err, http.ErrServerClosed) || ctx.Err() != nil {
+			return
+		}
+		// The management address may not be up yet at boot: retry.
+		log.Warn("the public role cannot listen; retrying", "listen", listen, "err", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(10 * time.Second):
+		}
+	}
+}

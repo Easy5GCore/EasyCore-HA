@@ -58,6 +58,10 @@ type Config struct {
 	Sync Sync `yaml:"sync"`
 	// Wait is how long each unit may take to start and bind (default 60s).
 	Wait time.Duration `yaml:"wait"`
+	// RoleListen is the host:port of the public read-only role (GET
+	// /ha/role, for the other appliances' cluster view). Default: the node's
+	// management address, TCP 7846; "off" turns it off.
+	RoleListen string `yaml:"role_listen"`
 }
 
 // Floating is the pair's floating addresses.
