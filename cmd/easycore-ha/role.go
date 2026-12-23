@@ -38,6 +38,18 @@ type rolePeer struct {
 	SilentSeconds float64 `json:"silent_seconds"`
 }
 
+// roleHealth is the pair's own links as this node hears its peer: each
+// heartbeat path up when a valid heartbeat arrived on it within roleHeard
+// (the controller declares the peer lost after 3 s on both paths).
+type roleHealth struct {
+	LinkUp      bool       `json:"link_up"`      // the pair link (WireGuard ha0) carries heartbeats
+	HeartbeatUp bool       `json:"heartbeat_up"` // the peer is heard on either path
+	LastPulse   *time.Time `json:"last_pulse,omitempty"`
+}
+
+// roleHeard is how recent a heartbeat must be for its path to count as up.
+const roleHeard = 5 * time.Second
+
 // roleInfo is GET /ha/role: who this node is, its role and the pair's
 // floating set, for the cluster view of the other appliances. It carries
 // nothing secret (no keys, no MACs) and changes nothing.
@@ -53,7 +65,8 @@ type roleInfo struct {
 	Floating    []string  `json:"floating"`
 	Updated     time.Time `json:"updated"`
 	roleNode
-	Peer rolePeer `json:"peer"`
+	Peer   rolePeer   `json:"peer"`
+	Health roleHealth `json:"health"`
 }
 
 func addr(a netip.Addr) string {
@@ -66,8 +79,12 @@ func addr(a netip.Addr) string {
 // roleOf builds the answer from the controller's status.
 func roleOf(st ha.Status, node hanode.Node, floating []string, now time.Time) roleInfo {
 	silent := 0.0
+	heard := func(t time.Time) bool { return !t.IsZero() && now.Sub(t) < roleHeard }
+	health := roleHealth{LinkUp: heard(st.Peer.SeenLink), HeartbeatUp: !st.Peer.Lost && heard(latest(st.Peer.SeenLink, st.Peer.SeenMgmt))}
 	if seen := latest(st.Peer.SeenLink, st.Peer.SeenMgmt); !seen.IsZero() {
 		silent = now.Sub(seen).Round(100 * time.Millisecond).Seconds()
+		at := seen.UTC()
+		health.LastPulse = &at
 	}
 	if floating == nil {
 		floating = []string{}
@@ -80,6 +97,7 @@ func roleOf(st ha.Status, node hanode.Node, floating []string, now time.Time) ro
 		Peer: rolePeer{roleNode: roleNode{Node: string(node.Peer.ID), Hostname: node.Peer.Hostname, Role: string(st.Peer.Role),
 			Management: addr(node.Peer.Management), Transit: addr(node.Peer.Transit), Loopback: addr(node.Peer.Loopback), Link: addr(node.Peer.Link)},
 			Lost: st.Peer.Lost, SilentSeconds: silent},
+		Health: health,
 	}
 }
 

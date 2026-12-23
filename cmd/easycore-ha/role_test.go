@@ -74,3 +74,30 @@ func TestRoleListen(t *testing.T) {
 		t.Errorf("no management address: %q", got)
 	}
 }
+
+// The role says how the pair hears itself: the ha0 link up while heartbeats
+// arrive on it, the heartbeat up while either path is heard, and the last pulse.
+func TestRoleReportsThePairHealth(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		name       string
+		peer       ha.PeerView
+		link, beat bool
+		pulseKnown bool
+	}{
+		{"both paths heard", ha.PeerView{SeenLink: now.Add(-time.Second), SeenMgmt: now.Add(-time.Second)}, true, true, true},
+		{"only management heard", ha.PeerView{SeenLink: now.Add(-time.Minute), SeenMgmt: now.Add(-time.Second)}, false, true, true},
+		{"peer lost", ha.PeerView{SeenLink: now.Add(-time.Minute), SeenMgmt: now.Add(-time.Minute), Lost: true}, false, false, true},
+		{"never heard", ha.PeerView{}, false, false, false},
+	}
+	for _, c := range cases {
+		got := roleOf(ha.Status{Role: ha.RoleActive, Peer: c.peer}, testNode(), nil, now)
+		if got.Health.LinkUp != c.link || got.Health.HeartbeatUp != c.beat || (got.Health.LastPulse != nil) != c.pulseKnown {
+			t.Fatalf("%s: %+v", c.name, got.Health)
+		}
+	}
+	b, _ := json.Marshal(roleOf(ha.Status{}, testNode(), nil, now))
+	if !strings.Contains(string(b), `"health":{"link_up":false,"heartbeat_up":false}`) {
+		t.Fatalf("health in the answer: %s", b)
+	}
+}
