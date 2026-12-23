@@ -22,7 +22,7 @@ EasyCore deploys as one cluster of four pairs on eight hosts: the EasyOpen5GS co
 four use this controller. Every EasyCore repository shows the same two diagrams.
 
 **L3 logical.** Every service is a /32 on a dummy interface, announced over OSPF, and the /32s float on the active node
-of each pair. Inside each pair, ha0 is a WireGuard link (UDP 51844) that carries the heartbeat (UDP 7843, also sent
+of each pair. Inside each pair, ha0 is a WireGuard link (UDP 51844; the ePDG pair uses 51852) that carries the heartbeat (UDP 7843, also sent
 over the management network) and the replication or file sync.
 
 ![HA L3 logical: four active/standby pairs, ha0, heartbeat and replication in each](docs/images/architecture/ha-l3-logical.png)
