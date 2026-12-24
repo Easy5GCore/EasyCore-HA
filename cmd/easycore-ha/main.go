@@ -8,6 +8,7 @@
 //	easycore-ha release
 //	easycore-ha promote -force [-override-routing -confirm TEXT]
 //	easycore-ha init -node a|b ...                            write the node identity and the pair key
+//	easycore-ha switchover-key [-key FILE]                    print the key of the signed remote switchover
 //	easycore-ha check [-config FILE] [-node FILE]             validate, change nothing
 //	easycore-ha version
 package main
@@ -50,6 +51,7 @@ commands:
   release      give the service up on this node (graceful)
   promote      take the service over now (needs -force)
   init         write this node's identity and the pair key
+  switchover-key  print the key the packet core signs a remote switchover with
   check        validate the configuration and show what it would manage
   version      print the version
 `
@@ -69,6 +71,8 @@ func execute(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		err = cmdControl(ctx, cmd, rest, stdout, stderr)
 	case "init":
 		err = cmdInit(rest, stdin, stdout, stderr)
+	case "switchover-key":
+		err = cmdSwitchoverKey(rest, stdout, stderr)
 	case "check":
 		err = cmdCheck(rest, stdout, stderr)
 	case "version", "-version", "--version":

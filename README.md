@@ -28,7 +28,7 @@ go get github.com/Easy5GCore/EasyCore-HA@v0.2.0
 | `filesync` | Copies an allowlisted set of files and trees from the active to the standby over the pair link every 30 s (owners by name, deletions to a trash with a mass-delete guard, consistent SQLite snapshots, a token derived from the pair key). For a product without a database, it is the `Follow` pass. |
 | `filedata` | `ha.Data` for a product without a database: the active node serves its files on the pair link, `Follow` is one `filesync` pass. |
 | `epdg` | `ha.Network` for an ePDG host (VectorCore ePDG and AAA in Docker): floating addresses, routes, cost, units, the egress guard and the kill by cgroup, driven by one YAML file. |
-| `cmd/easycore-ha` | The ePDG pair's daemon and command line (`run`, `status`, `switchover`, `maintenance`, `release`, `promote`, `init`, `check`). Packaging: [packaging/epdg](packaging/epdg/README.md); `make epdg-dist` builds the tarball. |
+| `cmd/easycore-ha` | The ePDG pair's daemon and command line (`run`, `status`, `switchover`, `maintenance`, `release`, `promote`, `init`, `switchover-key`, `check`), and the public role on TCP 7846 with its one signed call, the packet core's remote switchover. Packaging: [packaging/epdg](packaging/epdg/README.md); `make epdg-dist` builds the tarball. |
 
 What stays in each product: the code that implements `ha.Network` (addresses, FRR, units, the guard rules), the pairing
 commands and the API and UI. See [docs/integration.md](docs/integration.md).

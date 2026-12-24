@@ -143,16 +143,28 @@ func (c *Controller) runForceLocked(f *forceRequest) {
 
 // audit appends a forced command to the audit file.
 func (c *Controller) audit(f *forceRequest, ok bool, why string) {
-	line, _ := json.Marshal(map[string]any{
-		"at": wall(c.clock.Now()), "command": f.kind, "override_routing": f.OverrideRouting, "uid": f.uid,
-		"accepted": ok, "detail": why, "node": string(c.cfg.Node.ID),
-	})
+	c.RecordAudit(map[string]any{"command": f.kind, "override_routing": f.OverrideRouting, "uid": f.uid, "accepted": ok, "detail": why})
+	c.log.Warn("forced command", "command", f.kind, "accepted", ok, "detail", why)
+}
+
+// RecordAudit appends one JSON line to the audit file (Config.AuditFile,
+// 0600): the fields given, with "at" and this node's "node" added. The
+// forced commands and the signed remote switchover of a product's public
+// role use it.
+func (c *Controller) RecordAudit(fields map[string]any) {
+	line := map[string]any{"at": wall(c.clock.Now()), "node": string(c.cfg.Node.ID)}
+	for k, v := range fields {
+		line[k] = v
+	}
+	b, err := json.Marshal(line)
+	if err != nil {
+		return
+	}
 	if err := os.MkdirAll(filepath.Dir(c.cfg.AuditFile), 0o700); err == nil {
 		af, err := os.OpenFile(c.cfg.AuditFile, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
 		if err == nil {
-			_, _ = af.Write(append(line, '\n'))
+			_, _ = af.Write(append(b, '\n'))
 			_ = af.Close()
 		}
 	}
-	c.log.Warn("forced command", "command", f.kind, "accepted", ok, "detail", why)
 }

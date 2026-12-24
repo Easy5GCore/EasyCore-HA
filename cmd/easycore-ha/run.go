@@ -88,7 +88,10 @@ func cmdRun(ctx context.Context, args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	go serveRole(ctx, roleListen(&cfg, node), roleHandler(ctl.Status, node, cfg.Floating.Addresses), log)
+	// The public role, and on it the signed switchover the packet core
+	// sends (its key derived from the pair key; switchover.go).
+	sw := newRemoteSwitch(key, node, ctl.Status, ctl.Switchover, ctl.RecordAudit, log)
+	go serveRole(ctx, roleListen(&cfg, node), roleHandler(ctl.Status, node, cfg.Floating.Addresses, sw), log)
 	log.Info("starting the HA controller", "version", version, "node", string(node.ID), "peer", string(node.Peer.ID))
 	return ctl.Run(ctx)
 }

@@ -71,6 +71,39 @@ shape, for the cluster view of the other appliances (EasyOpen5GS draws the ePDG 
 It carries no key, token or MAC address and changes nothing. `role_listen` in `epdg.yaml` moves it (`host:port`) or
 turns it off (`off`). Allow TCP 7846 on the management interface from the hosts that read it.
 
+## The signed switchover
+
+The same port serves one call that changes something: `POST /ha/switchover`, so the packet core (EasyOpen5GS) can
+switch the ePDG pair from any EasyCore product's HA diagram. It needs a signature under the **switchover key**, which
+each node derives from the pair key (`HMAC-SHA256(pair key, "easycore-ha epdg switchover v1")`): the pair needs
+nothing new, and the key opens this call only (the heartbeat and the file sync use keys of their own; the pair key
+cannot be recovered from it). The role then carries `"switchover": {"signed": 1, "key_id": "<16 hex>"}`, the key's
+name, never the key.
+
+Give the key to the core once, as root on either node:
+
+```
+easycore-ha switchover-key
+# Switchover Key: <64 hex characters>
+# Key ID: <16 hex characters>
+```
+
+and put it on the core (`PUT /api/v1/ha/cluster/epdg/switchover-key` with `{"key": "<64 hex>"}`; it is kept in
+the core's secret store and never shown again; `GET /api/v1/ha/cluster/epdg` shows its key ID). A new pair key makes
+a new switchover key: give the core the new one.
+
+A request carries `X-EasyCore-Time` (Unix seconds), `X-EasyCore-Nonce` (16 to 32 random bytes, hex) and
+`X-EasyCore-Signature: v1=<hex HMAC-SHA256(key, "easycore-ha switchover request v1\n" + method + "\n" + path + "\n" +
+time + "\n" + nonce + "\n" + hex(SHA-256(body)))>`, and the body `{"node": "a"|"b", "user", "origin", "via"}`, where
+`node` is the node to make active. A time more than 60 s from the node's clock, a nonce seen in the last two minutes,
+or a bad signature answers 401. The active node checks that the target is its peer, heard, standby, eligible and
+caught up, and then releases as `easycore-ha switchover` does; the target already active answers 200 with
+`accepted: false` and `code: already_active`; a node that is not active answers 409 `not_active` (ask the other
+node); a refusal answers 409 `refused` with the reason. Every answer is signed back (`X-EasyCore-Signature` over
+`"easycore-ha switchover reply v1\n" + nonce + "\n" + status + "\n" + hex(SHA-256(body))`). Each authenticated request
+is a line in `/var/lib/epdg/ha/audit.log` (`command: remote-switchover`, the target, the user, origin and path the
+core reports, the caller's address and the result); refused signatures are logged, not audited.
+
 ## Pairing two nodes
 
 The pair link `ha0` (WireGuard, MTU low enough for the transit path) is the deployer's. On each node:
@@ -107,6 +140,7 @@ easycore-ha switchover
 easycore-ha maintenance on|off [-reason TEXT]
 easycore-ha release
 easycore-ha promote -force [-override-routing -confirm "override routing"]
+easycore-ha switchover-key
 ```
 
 Without a pair (no `node.yaml`) `easycore-ha run` logs that it is a single node and exits 0.

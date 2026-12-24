@@ -178,6 +178,17 @@ func peerUID(conn net.Conn) (uint32, bool) {
 	return cred.Uid, true
 }
 
+// Switchover asks the decision loop for a planned switchover, as POST
+// /switchover on the control socket does: only an active node whose peer can
+// take over releases; the answer says why not otherwise.
+func (c *Controller) Switchover(ctx context.Context) (SwitchoverResult, error) {
+	resp, err := c.request(ctx, request{kind: "switchover"})
+	if err != nil {
+		return SwitchoverResult{}, err
+	}
+	return SwitchoverResult{Accepted: resp.Accepted, Reason: resp.Reason}, nil
+}
+
 // request hands a control request to the decision loop and waits for it.
 func (c *Controller) request(ctx context.Context, r request) (response, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)

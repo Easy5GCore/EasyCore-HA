@@ -852,6 +852,27 @@ func TestForcedCommands(t *testing.T) {
 	}
 }
 
+// RecordAudit appends the caller's fields with the time and this node, one
+// JSON line each (the signed remote switchover of the public role uses it).
+func TestRecordAudit(t *testing.T) {
+	r := newRig(t)
+	r.c.RecordAudit(map[string]any{"command": "remote-switchover", "target": "b", "accepted": true})
+	b, err := os.ReadFile(r.cfg.AuditFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var line map[string]any
+	if err := json.Unmarshal(b, &line); err != nil {
+		t.Fatalf("%v: %s", err, b)
+	}
+	if line["command"] != "remote-switchover" || line["target"] != "b" || line["accepted"] != true || line["node"] != string(r.cfg.Node.ID) || line["at"] == nil {
+		t.Fatalf("line %v", line)
+	}
+	if fi, err := os.Stat(r.cfg.AuditFile); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v %v", fi.Mode(), err)
+	}
+}
+
 func TestBadPeerIsFaultNeverLost(t *testing.T) {
 	other := []byte("ffffffffffffffffffffffffffffffff")
 	r := standbyBehind(t)

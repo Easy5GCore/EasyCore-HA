@@ -24,7 +24,7 @@ func testNode() hanode.Node {
 func TestRoleAnswersTheNodeThePeerAndTheFloatingSet(t *testing.T) {
 	seen := time.Now().Add(-1500 * time.Millisecond)
 	st := ha.Status{Role: ha.RoleActive, Term: 2, Health: ha.Health{OK: true}, Peer: ha.PeerView{Role: ha.RoleStandby, SeenLink: seen}}
-	h := roleHandler(func() ha.Status { return st }, testNode(), []string{"203.0.113.10", "203.0.113.11"})
+	h := roleHandler(func() ha.Status { return st }, testNode(), []string{"203.0.113.10", "203.0.113.11"}, nil)
 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ha/role", nil))

@@ -52,7 +52,9 @@ const roleHeard = 5 * time.Second
 
 // roleInfo is GET /ha/role: who this node is, its role and the pair's
 // floating set, for the cluster view of the other appliances. It carries
-// nothing secret (no keys, no MACs) and changes nothing.
+// nothing secret (no keys, no MACs) and changes nothing. Switchover, when
+// set, says the node serves the signed POST /ha/switchover (switchover.go)
+// and names the key it takes (its key ID, never the key).
 type roleInfo struct {
 	Product     string    `json:"product"`
 	Version     string    `json:"version"`
@@ -65,8 +67,9 @@ type roleInfo struct {
 	Floating    []string  `json:"floating"`
 	Updated     time.Time `json:"updated"`
 	roleNode
-	Peer   rolePeer   `json:"peer"`
-	Health roleHealth `json:"health"`
+	Peer       rolePeer        `json:"peer"`
+	Health     roleHealth      `json:"health"`
+	Switchover *roleSwitchover `json:"switchover,omitempty"`
 }
 
 func addr(a netip.Addr) string {
@@ -108,9 +111,13 @@ func latest(a, b time.Time) time.Time {
 	return b
 }
 
-// roleHandler answers GET /ha/role (and HEAD); anything else is 404/405.
-func roleHandler(status func() ha.Status, node hanode.Node, floating []string) http.Handler {
+// roleHandler answers GET /ha/role (and HEAD) and, when sw is set, the
+// signed POST /ha/switchover; anything else is 404/405.
+func roleHandler(status func() ha.Status, node hanode.Node, floating []string, sw *remoteSwitch) http.Handler {
 	mux := http.NewServeMux()
+	if sw != nil {
+		mux.Handle(switchoverPath, sw)
+	}
 	mux.HandleFunc("/ha/role", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
@@ -119,7 +126,9 @@ func roleHandler(status func() ha.Status, node hanode.Node, floating []string) h
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(roleOf(status(), node, floating, time.Now()))
+		ri := roleOf(status(), node, floating, time.Now())
+		ri.Switchover = sw.role()
+		_ = json.NewEncoder(w).Encode(ri)
 	})
 	return mux
 }
@@ -152,7 +161,7 @@ func serveRole(ctx context.Context, listen string, h http.Handler, log *slog.Log
 		defer cancel()
 		_ = srv.Shutdown(sctx)
 	}()
-	log.Info("serving the public role", "listen", listen, "path", "/ha/role")
+	log.Info("serving the public role", "listen", listen, "path", "/ha/role", "signed", switchoverPath)
 	for ctx.Err() == nil {
 		err := srv.ListenAndServe()
 		if errors.Is(err, http.ErrServerClosed) || ctx.Err() != nil {
