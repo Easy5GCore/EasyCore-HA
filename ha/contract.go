@@ -83,6 +83,10 @@ type Health struct {
 	// Invariants lists the HA invariants that do not hold (graceful-restart
 	// under router ospf, ...).
 	Invariants []string `json:"invariants,omitempty"`
+	// MissingImages lists the container images the managed services need
+	// that are not present on this node (read on a node that is not
+	// active): such a node cannot take the service over.
+	MissingImages []string `json:"missing_images,omitempty"`
 	// Guard is the egress guard table's state: "on", "off" or "" (unknown).
 	Guard string `json:"guard,omitempty"`
 }

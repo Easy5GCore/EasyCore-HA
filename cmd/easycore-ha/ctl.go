@@ -211,6 +211,9 @@ func printStatus(w io.Writer, st ha.Status, stale bool) {
 		p("Health Detail", st.Health.Detail)
 	}
 	p("Egress Guard", guardWord(st.Health.Guard))
+	for _, img := range st.Health.MissingImages {
+		p("Image Missing", img)
+	}
 	for _, inv := range st.Health.Invariants {
 		p("Invariant Broken", inv)
 	}

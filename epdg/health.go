@@ -62,6 +62,11 @@ func (n *Net) Health(ctx context.Context, role ha.Role, failWindow time.Duration
 	if err != nil {
 		return h, err
 	}
+	if n.images != nil && (role == ha.RoleStandby || role == ha.RoleFault) {
+		if miss, ierr := n.images.Missing(ctx); ierr == nil {
+			h.MissingImages = miss
+		}
+	}
 	h.Guard = n.guardState(ctx)
 	h.Invariants = n.invariants(ctx, role, h.Guard)
 	if role == ha.RoleStandby || role == ha.RoleFault {

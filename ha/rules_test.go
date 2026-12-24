@@ -1177,3 +1177,23 @@ func TestMaintenanceNoActiveReapply(t *testing.T) {
 		t.Fatal("the active role is not re-applied after maintenance")
 	}
 }
+
+// A standby that lacks an image its services need is not eligible, says
+// which, and raises an alert; it is eligible again once the image is there.
+func TestMissingImageMakesStandbyNotEligible(t *testing.T) {
+	r := standbyBehind(t)
+	r.net.set(func(n *fakeNetwork) { n.health = Health{OK: true, MissingImages: []string{"vowifi-epdg:easycore-e9f5419"}} })
+	r.run(8*time.Second, r.beats(activePeer(1)))
+	st := r.c.Status()
+	if st.Eligible || st.NotEligible != "Image Missing: vowifi-epdg:easycore-e9f5419" {
+		t.Fatalf("eligible %t: %q", st.Eligible, st.NotEligible)
+	}
+	if !r.hasAlert("image-missing") {
+		t.Fatal("no image-missing alert")
+	}
+	r.net.set(func(n *fakeNetwork) { n.health = Health{OK: true} })
+	r.run(8*time.Second, r.beats(activePeer(1)))
+	if st := r.c.Status(); !st.Eligible || r.hasAlert("image-missing") {
+		t.Fatalf("still not eligible: %q", st.NotEligible)
+	}
+}

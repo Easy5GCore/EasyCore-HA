@@ -56,13 +56,17 @@ const roleHeard = 5 * time.Second
 // set, says the node serves the signed POST /ha/switchover (switchover.go)
 // and names the key it takes (its key ID, never the key).
 type roleInfo struct {
-	Product     string    `json:"product"`
-	Version     string    `json:"version"`
-	Paired      bool      `json:"paired"`
-	Term        uint64    `json:"term"`
-	Maintenance bool      `json:"maintenance"`
-	Healthy     bool      `json:"healthy"`
-	Detail      string    `json:"detail,omitempty"`
+	Product     string `json:"product"`
+	Version     string `json:"version"`
+	Paired      bool   `json:"paired"`
+	Term        uint64 `json:"term"`
+	Maintenance bool   `json:"maintenance"`
+	Healthy     bool   `json:"healthy"`
+	Detail      string `json:"detail,omitempty"`
+	// Eligible and NotEligible: a node that is not active can take the
+	// service over, and if not, why ("Image Missing: <image>", ...).
+	Eligible    bool      `json:"eligible"`
+	NotEligible string    `json:"not_eligible,omitempty"`
 	Alerts      int       `json:"alerts"`
 	Floating    []string  `json:"floating"`
 	Updated     time.Time `json:"updated"`
@@ -94,7 +98,7 @@ func roleOf(st ha.Status, node hanode.Node, floating []string, now time.Time) ro
 	}
 	return roleInfo{
 		Product: "epdg", Version: version, Paired: true, Term: st.Term, Maintenance: st.Maintenance,
-		Healthy: st.Health.OK, Detail: st.Health.Detail, Alerts: len(st.Alerts), Floating: floating, Updated: st.Updated,
+		Healthy: st.Health.OK, Detail: st.Health.Detail, Eligible: st.Eligible, NotEligible: st.NotEligible, Alerts: len(st.Alerts), Floating: floating, Updated: st.Updated,
 		roleNode: roleNode{Node: string(node.ID), Hostname: node.Hostname, Role: string(st.Role),
 			Management: addr(node.Management), Transit: addr(node.Transit), Loopback: addr(node.Loopback), Link: addr(node.Link)},
 		Peer: rolePeer{roleNode: roleNode{Node: string(node.Peer.ID), Hostname: node.Peer.Hostname, Role: string(st.Peer.Role),

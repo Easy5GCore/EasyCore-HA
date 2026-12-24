@@ -102,6 +102,7 @@ func seal(key []byte, hb Heartbeat) ([]byte, error) {
 	hb.Health.Detail = cut(hb.Health.Detail, 80)
 	hb.Health.Failing = cutList(hb.Health.Failing, 4, 32)
 	hb.Health.Invariants = cutList(hb.Health.Invariants, 2, 48)
+	hb.Health.MissingImages = cutList(hb.Health.MissingImages, 2, 64)
 	if hb.Watchdog != nil {
 		w := *hb.Watchdog
 		w.Starved, w.Softdog = cut(w.Starved, 48), cut(w.Softdog, 16)

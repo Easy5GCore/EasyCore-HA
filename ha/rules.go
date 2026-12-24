@@ -285,6 +285,8 @@ func (c *Controller) eligibleLocked(now time.Time) (bool, string) {
 		return false, "the health reading is unknown"
 	case !h.OK:
 		return false, "not healthy: " + h.Detail
+	case len(h.MissingImages) > 0:
+		return false, "Image Missing: " + strings.Join(h.MissingImages, ", ")
 	case len(inv) > 0:
 		return false, "HA invariant: " + strings.Join(inv, "; ")
 	case c.peer.heard && c.peer.hb.Identity != "" && !c.identityOKLocked():

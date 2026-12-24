@@ -1114,3 +1114,32 @@ func TestGracefulRestartInvariant(t *testing.T) {
 }
 
 func slogDiscard() *slogLogger { return newDiscardLogger() }
+
+type fakeImages struct {
+	miss []string
+	err  error
+}
+
+func (f fakeImages) Missing(context.Context) ([]string, error) { return f.miss, f.err }
+
+func TestHealthStandbyReportsMissingImages(t *testing.T) {
+	_, n := newHost(t)
+	ctx := t.Context()
+	if err := n.Standby(ctx, ha.RoleStandby); err != nil {
+		t.Fatal(err)
+	}
+	WithImages(fakeImages{miss: []string{"vowifi-epdg:easycore-e9f5419"}})(n)
+	got, err := n.Health(ctx, ha.RoleStandby, time.Minute)
+	if err != nil || len(got.MissingImages) != 1 || got.MissingImages[0] != "vowifi-epdg:easycore-e9f5419" {
+		t.Fatalf("%+v %v", got, err)
+	}
+	// An unreadable list is unknown, not missing; the active node never checks.
+	WithImages(fakeImages{err: errors.New("docker down")})(n)
+	if got, _ = n.Health(ctx, ha.RoleStandby, time.Minute); len(got.MissingImages) != 0 {
+		t.Fatalf("%+v", got)
+	}
+	WithImages(fakeImages{miss: []string{"x:1"}})(n)
+	if got, _ = n.Health(ctx, ha.RolePromoting, time.Minute); len(got.MissingImages) != 0 {
+		t.Fatalf("%+v", got)
+	}
+}

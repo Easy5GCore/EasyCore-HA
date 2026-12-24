@@ -64,6 +64,7 @@ type Net struct {
 	sleep    func(ctx context.Context, d time.Duration)
 	get      HTTPGetter
 	pauser   Pauser
+	images   ImageChecker
 	// addrs lists the addresses of a link; allAddrs every interface's.
 	addrs    func(iface string) ([]netip.Addr, error)
 	allAddrs func() (map[string][]netip.Prefix, error)
@@ -109,6 +110,16 @@ func WithHTTPGet(g HTTPGetter) Option { return func(n *Net) { n.get = g } }
 // WithPauser pauses the file passes before an activation and resumes them
 // once a release or standby succeeded.
 func WithPauser(p Pauser) Option { return func(n *Net) { n.pauser = p } }
+
+// ImageChecker lists the required container images missing on this node.
+type ImageChecker interface {
+	Missing(ctx context.Context) ([]string, error)
+}
+
+// WithImages makes a node that is not active report the container images
+// its services need that are missing locally (a list that cannot be read
+// is unknown, not missing).
+func WithImages(c ImageChecker) Option { return func(n *Net) { n.images = c } }
 
 // WithAddrs replaces the reading of a link's addresses.
 func WithAddrs(f func(iface string) ([]netip.Addr, error)) Option {

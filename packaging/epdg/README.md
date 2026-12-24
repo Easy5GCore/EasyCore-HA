@@ -54,6 +54,32 @@ through any interface but `lo`), has no marker, drop-in, address or route, an em
 `sync.paths` and `sync.trees` from the active node every 30 seconds over the pair link (TCP 7845, authenticated with a
 token derived from the pair key, served only while the node is active).
 
+## Images on the standby
+
+The compose file names images that are often built locally (not in any registry), so an upgrade on one node can
+leave the other with an older tag, and a promotion there would fail on `pull access denied`. The controller therefore
+treats the images as part of eligibility:
+
+- On a node that is not active it resolves the images with `docker compose -p $EPDG_PROJECT -f $EPDG_COMPOSE -f
+  $EPDG_COMPOSE_HA config --images` (the three values come from `/etc/default/easycore-epdg`) and runs `docker image
+  inspect` on each, at most every 30 seconds. A list that cannot be read (file missing, docker down) is logged and
+  counts as unknown, not as missing.
+- A missing image makes the node **not eligible**: `Eligible To Take Over: No`, `Not Eligible Because: Image Missing:
+  <image>`, one `Image Missing: <image>` line per image in `easycore-ha status`, a critical `image-missing` alert, the
+  same reason as `not_eligible` (with `eligible`) in `GET /ha/role`, and `missing_images` in the status file and the
+  heartbeat. A switchover to it is refused meanwhile.
+- The standby then copies the image from the active node: `docker save` on the active, streamed over the pair link
+  (`GET /image?ref=<image>` on TCP 7847 of the link address, next to the file sync on 7845), `docker load` on the
+  standby. Nothing is pulled from a registry. The endpoint takes a bearer token derived from the pair key under a domain
+  of its own (`HMAC-SHA256(pair key, "easycore-ha image sync v1")`; the file sync's and switchover keys do not open it),
+  answers only while the node is active, and serves only images the compose files name. A stream is limited to 4 GiB and
+  15 minutes; the loaded image ID must equal the active node's (sent as `X-Image-ID`), or the image is removed again and
+  the copy counts as failed (retried every 5 minutes). Each served and each fetched image is a line in
+  `/var/lib/epdg/ha/audit.log` (`command: image-sync-serve` and `image-sync-fetch`).
+- The node is eligible again at the next reading after the image is loaded.
+
+Allow TCP 7847 on the pair link (`ha0`) between the two nodes.
+
 ## The public role
 
 Both nodes answer `GET http://<management>:7846/ha/role` (read-only, no sign-in) with the node's role and the pair's
@@ -61,7 +87,7 @@ shape, for the cluster view of the other appliances (EasyOpen5GS draws the ePDG 
 
 ```json
 {"product": "epdg", "version": "v0.3.0", "paired": true, "term": 2, "maintenance": false, "healthy": true,
- "alerts": 0, "floating": ["203.0.113.10", "203.0.113.11"], "updated": "2026-12-23T00:30:00Z",
+ "eligible": true, "alerts": 0, "floating": ["203.0.113.10", "203.0.113.11"], "updated": "2026-12-23T00:30:00Z",
  "node": "b", "hostname": "epdg-b", "role": "active", "management": "192.0.2.12", "transit": "198.51.100.12",
  "loopback": "203.0.113.12", "link": "203.0.113.2",
  "peer": {"node": "a", "hostname": "epdg-a", "role": "standby", "management": "192.0.2.11", "transit": "198.51.100.11",

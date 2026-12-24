@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/Easy5GCore/EasyCore-HA/epdg"
 	"github.com/Easy5GCore/EasyCore-HA/filedata"
 	"github.com/Easy5GCore/EasyCore-HA/ha"
 	"github.com/Easy5GCore/EasyCore-HA/hanode"
+	"github.com/Easy5GCore/EasyCore-HA/imagesync"
 )
 
 // errUsage: the flag package already printed the problem.
@@ -74,7 +77,10 @@ func cmdRun(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 	go data.Serve(ctx)
-	network := epdg.New(node, cfg, epdg.WithLogger(log), epdg.WithPauser(data))
+	// The container images the services need: a standby without one is not
+	// eligible, and copies it from the active node over the pair link.
+	imgCheck := &imagesync.Checker{Run: imagesync.ExecRunner{}, Log: log}
+	network := epdg.New(node, cfg, epdg.WithLogger(log), epdg.WithPauser(data), epdg.WithImages(imgCheck))
 	actions, err := ha.NewActions(network, data)
 	if err != nil {
 		return err
@@ -90,6 +96,12 @@ func cmdRun(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 	// The public role, and on it the signed switchover the packet core
 	// sends (its key derived from the pair key; switchover.go).
+	imgActive := func() bool { _, err := os.Stat(hanode.ActiveMarker); return err == nil }
+	imgToken := imagesync.Token(key)
+	go imagesync.Serve(ctx, imagesync.Addr(node.Link.String(), imagesync.DefaultPort),
+		&imagesync.Server{Token: imgToken, Check: imgCheck, Active: imgActive, Log: log, Audit: ctl.RecordAudit}, log)
+	go imagesync.Loop(ctx, &imagesync.Client{Base: "http://" + imagesync.Addr(node.Peer.Link.String(), imagesync.DefaultPort),
+		Token: imgToken, Check: imgCheck, Log: log, Audit: ctl.RecordAudit}, imgActive, 30*time.Second, 5*time.Minute, log)
 	sw := newRemoteSwitch(key, node, ctl.Status, ctl.Switchover, ctl.RecordAudit, log)
 	go serveRole(ctx, roleListen(&cfg, node), roleHandler(ctl.Status, node, cfg.Floating.Addresses, sw), log)
 	log.Info("starting the HA controller", "version", version, "node", string(node.ID), "peer", string(node.Peer.ID))
