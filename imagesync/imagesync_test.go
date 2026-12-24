@@ -18,11 +18,15 @@ import (
 type fakeDocker struct {
 	images   map[string]string
 	required string // output of compose config --images
-	stream   []byte // what save writes
-	loadAs   map[string]string
-	loaded   []byte
-	runs     int
-	removed  []string
+	// profile, when set, is the --profile the services sit behind:
+	// without it compose lists nothing, as the real one does.
+	profile     string
+	lastCompose []string
+	stream      []byte // what save writes
+	loadAs      map[string]string
+	loaded      []byte
+	runs        int
+	removed     []string
 }
 
 func (f *fakeDocker) Run(_ context.Context, name string, args ...string) (string, error) {
@@ -32,6 +36,15 @@ func (f *fakeDocker) Run(_ context.Context, name string, args ...string) (string
 	}
 	switch {
 	case args[0] == "compose":
+		f.lastCompose = args
+		if f.profile != "" {
+			for i := range args[:len(args)-1] {
+				if args[i] == "--profile" && args[i+1] == f.profile {
+					return f.required, nil
+				}
+			}
+			return "", nil
+		}
 		return f.required, nil
 	case args[0] == "image" && args[1] == "inspect":
 		if id, ok := f.images[args[len(args)-1]]; ok {
@@ -187,5 +200,23 @@ func TestFetchSizeBound(t *testing.T) {
 	}
 	if cliD.loaded != nil {
 		t.Fatal("an over-size stream was loaded")
+	}
+}
+
+// The services sit behind COMPOSE_PROFILES: the reading passes them, and an
+// empty list is an error (unknown), never "nothing missing".
+func TestRequiredPassesProfiles(t *testing.T) {
+	dir := t.TempDir()
+	envf := filepath.Join(dir, "easycore-epdg")
+	os.WriteFile(envf, []byte("EPDG_PROJECT=epdg\nEPDG_COMPOSE=/opt/epdg/compose.yml\nEPDG_COMPOSE_HA=/opt/epdg/compose.ha.yml\nCOMPOSE_PROFILES=epdg\n"), 0o600)
+	f := &fakeDocker{required: "vowifi-epdg:t1\nvowifi-aaa:t2\n", profile: "epdg", images: map[string]string{}}
+	c := &Checker{Run: f, EnvFile: envf}
+	imgs, err := c.Required(context.Background())
+	if err != nil || len(imgs) != 2 {
+		t.Fatalf("Required = %v, %v; compose args %v", imgs, err, f.lastCompose)
+	}
+	os.WriteFile(envf, []byte("EPDG_PROJECT=epdg\nEPDG_COMPOSE=/opt/epdg/compose.yml\n"), 0o600)
+	if imgs, err := c.Required(context.Background()); err == nil {
+		t.Fatalf("no profile: Required = %v, want an error (compose listed nothing)", imgs)
 	}
 }

@@ -141,7 +141,15 @@ func (c *Checker) Required(ctx context.Context) ([]string, error) {
 	if project == "" || base == "" {
 		return nil, errors.New("EPDG_PROJECT and EPDG_COMPOSE are not set in " + c.envFile())
 	}
-	args := []string{"compose", "-p", project, "-f", base}
+	args := []string{"compose"}
+	// The services sit behind the profiles the env file names, as for the
+	// systemd units (EnvironmentFile): without them compose lists nothing.
+	for _, p := range strings.Split(env["COMPOSE_PROFILES"], ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			args = append(args, "--profile", p)
+		}
+	}
+	args = append(args, "-p", project, "-f", base)
 	if ha != "" {
 		args = append(args, "-f", ha)
 	}
@@ -149,7 +157,13 @@ func (c *Checker) Required(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("docker compose config --images: %w", err)
 	}
-	return ParseImages(out), nil
+	imgs := ParseImages(out)
+	if len(imgs) == 0 {
+		// Services always need an image: an empty list means the reading
+		// is wrong (a profile or file not passed), never "nothing missing".
+		return nil, errors.New("docker compose config --images listed no image (check COMPOSE_PROFILES and the compose files in " + c.envFile() + ")")
+	}
+	return imgs, nil
 }
 
 // Present reports whether the image is in the local image store.
