@@ -284,6 +284,9 @@ func (c *Controller) finishActionLocked(j *job, now time.Time) {
 func (c *Controller) finishBackgroundLocked(j *job, now time.Time) {
 	switch j.kind {
 	case "reconcile":
+		if c.reconciled.IsZero() {
+			c.reconciled = now // done, well or not: later readings count
+		}
 		if j.err != nil {
 			c.logOnceLocked("reconcile", slog.LevelError, "reconcile", "role", string(c.role), "err", j.err)
 			if c.pendingRelease || c.exitFault {

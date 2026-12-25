@@ -516,7 +516,7 @@ func (c *Controller) faultReasonLocked(now time.Time) string {
 		return c.peer.protoWhy
 	case !c.peer.badAt.IsZero() && now.Sub(c.peer.badAt) < c.cfg.Timers.PeerLost:
 		return c.peer.badWhy
-	case c.healthKnownLocked(now) && !c.hd.h.OK:
+	case c.healthKnownLocked(now) && !c.hd.h.OK && c.healthSettledLocked(now):
 		d := c.hd.h.Detail
 		if d == "" {
 			d = "not healthy"

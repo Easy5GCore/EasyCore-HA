@@ -99,6 +99,7 @@ type Controller struct {
 	s1Count             int
 	degradedSince       time.Time
 	lastReconcile       time.Time
+	reconciled          time.Time // the first reconcile since the start ended
 	// followBadSince: the follow job (this standby's replication) has
 	// failed since then (zero: it works); followErr is the last error.
 	followBadSince time.Time

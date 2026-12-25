@@ -2,6 +2,7 @@ package ha
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1196,4 +1197,28 @@ func TestMissingImageMakesStandbyNotEligible(t *testing.T) {
 	if st := r.c.Status(); !st.Eligible || r.hasAlert("image-missing") {
 		t.Fatalf("still not eligible: %q", st.NotEligible)
 	}
+}
+
+// The first health reading runs before the first reconcile has put the guard
+// on; a healthy start must never report FAULT because of it.
+func TestStartupHealthyNeverFaults(t *testing.T) {
+	r := newRig(t)
+	r.net.set(func(n *fakeNetwork) { n.guardCounts, n.guard = true, false })
+	r.c.readHealth(context.Background()) // before any step: the guard is off
+	for el := time.Duration(0); el < 5*time.Second; el += 100 * time.Millisecond {
+		r.clk.Advance(100 * time.Millisecond)
+		r.tick()
+		if got := r.c.Role(); got == RoleFault {
+			t.Fatalf("healthy start reported FAULT after %s: %s", el, r.c.Status().Detail)
+		}
+	}
+	r.wantRole(RoleStandby)
+}
+
+// A start that really is broken still faults, after the start-up grace.
+func TestStartupBrokenStillFaults(t *testing.T) {
+	r := newRig(t)
+	r.net.set(func(n *fakeNetwork) { n.health = Health{Failing: []string{"x"}, Detail: "unit x not active"} })
+	r.run(r.c.grace()+time.Second, nil)
+	r.wantRole(RoleFault)
 }
