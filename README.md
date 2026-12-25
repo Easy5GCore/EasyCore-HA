@@ -13,7 +13,7 @@ the OSPF link-state database, as the routers see it, shows no other routed holde
 active node that is outranked, isolated or unhealthy gives the service up by itself.
 
 ```
-go get github.com/Easy5GCore/EasyCore-HA@v0.2.0
+go get github.com/Easy5GCore/EasyCore-HA@v0.4.0
 ```
 
 ## The EasyCore cluster
