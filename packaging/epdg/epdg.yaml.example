@@ -59,8 +59,8 @@ restart_counter: /var/lib/epdg/state/restart-counter
 
 # What the standby copies from the active node every 30 s over the pair link.
 sync:
-  paths: [/etc/default/easycore-epdg]
-  trees: [/opt/epdg/config]
+  paths: [/etc/default/easycore-epdg, /opt/epdg/compose.yml, /opt/epdg/compose.ha.yml]
+  trees: [/opt/epdg/epdg, /opt/epdg/aaa, /opt/epdg/certs]
 
 # Per unit: how long it may take to start and bind.
 wait: 60s
