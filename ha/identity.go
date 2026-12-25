@@ -16,7 +16,7 @@ func IdentityHash(floating []netip.Addr, upstream, ridA, ridB netip.Addr) string
 	slices.SortFunc(fl, func(a, b netip.Addr) int { return a.Compare(b) })
 	fl = slices.Compact(fl)
 	h := sha256.New()
-	h.Write([]byte("easyopen5gs-ha-identity-v1\n"))
+	h.Write([]byte(identityDomain + "\n"))
 	for _, a := range fl {
 		h.Write([]byte("floating " + a.String() + "\n"))
 	}

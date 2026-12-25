@@ -8,7 +8,8 @@ import (
 
 func TestHeartbeatSealUnseal(t *testing.T) {
 	hb := Heartbeat{Node: "b", Boot: "boot", Seq: 42, Role: RoleActive, Term: 7, DataTerm: 7, ServedTerm: 7, Released: true,
-		Attached: true, Health: Health{OK: true}, Maint: true, MaintVer: 3, GTPCRestart: map[string]uint8{"mme": 250}}
+		Attached: true, Health: Health{OK: true}, Maint: true, MaintVer: 3, GTPCRestart: map[string]uint8{"mme": 250},
+		Watchdog: &WatchdogStatus{Feeding: true, Softdog: "armed"}, Stall: 0.1234, Doing: "promote: the peer is gone"}
 	pkt, err := seal(testKey, hb)
 	if err != nil {
 		t.Fatal(err)
@@ -19,6 +20,17 @@ func TestHeartbeatSealUnseal(t *testing.T) {
 	got, err := unseal(testKey, pkt)
 	if err != nil || got.Term != 7 || got.Seq != 42 || !got.Released || got.GTPCRestart["mme"] != 250 || got.MaintVer != 3 || !got.Attached {
 		t.Fatalf("%+v %v", got, err)
+	}
+	if got.Watchdog == nil || !got.Watchdog.Feeding || got.Watchdog.Softdog != "armed" || got.Stall != 0.12 || got.Doing != "promote: the peer is gone" {
+		t.Fatalf("display fields: %+v %v %q", got.Watchdog, got.Stall, got.Doing)
+	}
+	// An older peer's heartbeat has none of them: decoded as nil and empty.
+	old, err := seal(testKey, Heartbeat{Node: "a", Boot: "boot", Seq: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(old, []byte(`"wd"`)) || bytes.Contains(old, []byte(`"doing"`)) {
+		t.Fatalf("empty display fields are sent: %s", old)
 	}
 	// Another key: bad MAC.
 	if _, err := unseal(bytes.Repeat([]byte{1}, 32), pkt); !errors.Is(err, errBadMAC) {
@@ -57,10 +69,21 @@ func TestHeartbeatSize(t *testing.T) {
 		Position: Position{MariaDB: "0-4294967295-18446744073709551615,1-4294967295-18446744073709551615", MongoInc: ^uint32(0), MongoTerm: 1 << 62},
 		Released: true, HealthDemoted: true, Identity: string(bytes.Repeat([]byte("f"), 32)),
 		NeedReseed: ^uint64(0), Reseeded: ^uint64(0), Unseeded: true, Maint: true, MaintVer: ^uint64(0),
-		GTPCRestart: map[string]uint8{"mme": 255, "sgwc": 255, "smf": 255}}
+		GTPCRestart: map[string]uint8{"mme": 255, "sgwc": 255, "smf": 255},
+		Watchdog:    &WatchdogStatus{Starved: long, Softdog: long}, Stall: 1e12, Doing: long}
 	pkt, err := seal(testKey, hb)
 	if err != nil || len(pkt) > maxHeartbeat {
 		t.Fatalf("worst-case heartbeat: %d bytes %v", len(pkt), err)
+	}
+	// The display-only fields gave way; the decision fields are all there.
+	got, err := unseal(testKey, pkt)
+	if err != nil || got.Doing != "" || got.MaintVer != ^uint64(0) || got.GTPCRestart["smf"] != 255 {
+		t.Fatalf("%+v %v", got, err)
+	}
+	// With short health texts they stay.
+	hb.Health = Health{OK: true}
+	if got, err = unsealed(t, hb); got.Watchdog == nil || got.Doing == "" {
+		t.Fatalf("short health: %+v %v", got, err)
 	}
 }
 
@@ -78,4 +101,13 @@ func TestReplayGuard(t *testing.T) {
 	if len(g.last) > replayBoots {
 		t.Fatalf("%d boot ids remembered", len(g.last))
 	}
+}
+
+func unsealed(t *testing.T, hb Heartbeat) (Heartbeat, error) {
+	t.Helper()
+	pkt, err := seal(testKey, hb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return unseal(testKey, pkt)
 }

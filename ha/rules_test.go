@@ -2,6 +2,7 @@ package ha
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -638,13 +639,20 @@ func TestPromotingTermNotServed(t *testing.T) {
 }
 
 // V1: a cost only counts as a term from the unheard peer and within the
-// newest known term + 100; the old default 10 is ignored with an alert.
+// newest known term + 100; the default 10 (a peer without the controller)
+// and an implausible cost are ignored, each with its own alert.
 func TestCostDerivedTerms(t *testing.T) {
 	r := newRig(t, withState(persisted{Term: 1, DataTerm: 1, ServedTerm: 1}))
 	r.peerW(func(n *wnode) { n.cost, n.attached = 10, false })
 	r.run(2*time.Second, nil)
-	if st := r.c.Status(); st.ServedTerm != 1 || !r.hasAlert("implausible-cost") {
-		t.Fatalf("cost 10 must be ignored with an alert: served %d, alerts %v", st.ServedTerm, st.Alerts)
+	if st := r.c.Status(); st.ServedTerm != 1 || !r.hasAlert("peer-default-cost") || r.hasAlert("implausible-cost") {
+		t.Fatalf("cost 10 must be ignored with the default-cost alert: served %d, alerts %v", st.ServedTerm, st.Alerts)
+	}
+	ri := newRig(t, withState(persisted{Term: 1, DataTerm: 1, ServedTerm: 1}))
+	ri.peerW(func(n *wnode) { n.cost, n.attached = FloatingCost(500), false })
+	ri.run(2*time.Second, nil)
+	if st := ri.c.Status(); st.ServedTerm != 1 || !ri.hasAlert("implausible-cost") {
+		t.Fatalf("term 500 from the peer's cost must be ignored as implausible: served %d, alerts %v", st.ServedTerm, st.Alerts)
 	}
 	r.peerW(func(n *wnode) { n.cost = FloatingCost(7) })
 	r.run(2*time.Second, nil)
@@ -842,6 +850,27 @@ func TestForcedCommands(t *testing.T) {
 	b, _ := os.ReadFile(r.cfg.AuditFile)
 	if n := strings.Count(string(b), "\n"); n != 4 {
 		t.Fatalf("audit lines %d, want 4:\n%s", n, b)
+	}
+}
+
+// RecordAudit appends the caller's fields with the time and this node, one
+// JSON line each (the signed remote switchover of the public role uses it).
+func TestRecordAudit(t *testing.T) {
+	r := newRig(t)
+	r.c.RecordAudit(map[string]any{"command": "remote-switchover", "target": "b", "accepted": true})
+	b, err := os.ReadFile(r.cfg.AuditFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var line map[string]any
+	if err := json.Unmarshal(b, &line); err != nil {
+		t.Fatalf("%v: %s", err, b)
+	}
+	if line["command"] != "remote-switchover" || line["target"] != "b" || line["accepted"] != true || line["node"] != string(r.cfg.Node.ID) || line["at"] == nil {
+		t.Fatalf("line %v", line)
+	}
+	if fi, err := os.Stat(r.cfg.AuditFile); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v %v", fi.Mode(), err)
 	}
 }
 
@@ -1148,4 +1177,48 @@ func TestMaintenanceNoActiveReapply(t *testing.T) {
 	if r.net.count("activate") == before {
 		t.Fatal("the active role is not re-applied after maintenance")
 	}
+}
+
+// A standby that lacks an image its services need is not eligible, says
+// which, and raises an alert; it is eligible again once the image is there.
+func TestMissingImageMakesStandbyNotEligible(t *testing.T) {
+	r := standbyBehind(t)
+	r.net.set(func(n *fakeNetwork) { n.health = Health{OK: true, MissingImages: []string{"vowifi-epdg:easycore-e9f5419"}} })
+	r.run(8*time.Second, r.beats(activePeer(1)))
+	st := r.c.Status()
+	if st.Eligible || st.NotEligible != "Image Missing: vowifi-epdg:easycore-e9f5419" {
+		t.Fatalf("eligible %t: %q", st.Eligible, st.NotEligible)
+	}
+	if !r.hasAlert("image-missing") {
+		t.Fatal("no image-missing alert")
+	}
+	r.net.set(func(n *fakeNetwork) { n.health = Health{OK: true} })
+	r.run(8*time.Second, r.beats(activePeer(1)))
+	if st := r.c.Status(); !st.Eligible || r.hasAlert("image-missing") {
+		t.Fatalf("still not eligible: %q", st.NotEligible)
+	}
+}
+
+// The first health reading runs before the first reconcile has put the guard
+// on; a healthy start must never report FAULT because of it.
+func TestStartupHealthyNeverFaults(t *testing.T) {
+	r := newRig(t)
+	r.net.set(func(n *fakeNetwork) { n.guardCounts, n.guard = true, false })
+	r.c.readHealth(context.Background()) // before any step: the guard is off
+	for el := time.Duration(0); el < 5*time.Second; el += 100 * time.Millisecond {
+		r.clk.Advance(100 * time.Millisecond)
+		r.tick()
+		if got := r.c.Role(); got == RoleFault {
+			t.Fatalf("healthy start reported FAULT after %s: %s", el, r.c.Status().Detail)
+		}
+	}
+	r.wantRole(RoleStandby)
+}
+
+// A start that really is broken still faults, after the start-up grace.
+func TestStartupBrokenStillFaults(t *testing.T) {
+	r := newRig(t)
+	r.net.set(func(n *fakeNetwork) { n.health = Health{Failing: []string{"x"}, Detail: "unit x not active"} })
+	r.run(r.c.grace()+time.Second, nil)
+	r.wantRole(RoleFault)
 }

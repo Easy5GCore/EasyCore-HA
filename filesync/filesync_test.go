@@ -80,8 +80,10 @@ func TestNeverDeletes(t *testing.T) {
 
 type fake struct{ man []Entry }
 
-func (f fake) Manifest(context.Context) ([]Entry, error) { return f.man, nil }
-func (f fake) Fetch(context.Context, string) ([]byte, error) {
+func (f fake) Manifest(context.Context) (Manifest, error) {
+	return Manifest{Version: Version, Entries: f.man}, nil
+}
+func (f fake) Fetch(context.Context, string, string) ([]byte, error) {
 	return []byte("x"), nil
 }
 
@@ -102,10 +104,10 @@ func TestServerRefusesOtherPaths(t *testing.T) {
 	write(t, act, "/etc/other", "secret", 0o600)
 	srv := httptest.NewServer(&Server{Paths: []string{"/etc/app/a.conf"}, Root: act})
 	defer srv.Close()
-	if _, err := (HTTPSource{Base: srv.URL}).Fetch(context.Background(), "/etc/other"); err == nil {
+	if _, err := (HTTPSource{Base: srv.URL}).Fetch(context.Background(), "/etc/other", ""); err == nil {
 		t.Fatal("served a path outside the allowlist")
 	}
-	if _, err := (HTTPSource{Base: srv.URL}).Fetch(context.Background(), "/etc/app/../other"); err == nil {
+	if _, err := (HTTPSource{Base: srv.URL}).Fetch(context.Background(), "/etc/app/../other", ""); err == nil {
 		t.Fatal("served a traversal")
 	}
 }

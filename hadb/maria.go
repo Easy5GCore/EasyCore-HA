@@ -207,6 +207,11 @@ func (db *DB) mariaReseed(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// What is dumped is known before the peer is touched.
+	dbs, err := db.dumpDatabases(ctx)
+	if err != nil {
+		return err
+	}
 	peer, err := db.d.Peer(ctx, admin)
 	if err != nil {
 		return err
@@ -245,14 +250,20 @@ func (db *DB) mariaReseed(ctx context.Context) error {
 		"--socket=/run/mysqld/mysqld.sock", "--user=root",
 		"--single-transaction", "--gtid", "--master-data=1",
 		"--add-drop-database", "--routines", "--events", "--triggers", "--hex-blob",
-		"--databases", AppDatabase,
+		"--databases",
 	}}
+	dump.Args = append(dump.Args, dbs...)
 	load := Command{Name: "mariadb", Args: []string{
 		"--host=" + db.node.Peer.Link.String(), fmt.Sprintf("--port=%d", MariaDBPort), "--user=" + AdminUser,
 		"--init-command=SET SESSION sql_log_bin=0",
 	}, Env: []string{"MYSQL_PWD=" + admin}}
 	if err := db.d.Host.Pipe(ctx, dump, load); err != nil {
 		return fmt.Errorf("dump into the peer: %w", err)
+	}
+	if db.accounts {
+		if err := db.copyAccounts(ctx, peer, dbs); err != nil {
+			return fmt.Errorf("copy the accounts of %s to the peer: %w", strings.Join(dbs, ", "), err)
+		}
 	}
 	change := fmt.Sprintf("CHANGE MASTER TO MASTER_HOST=%s, MASTER_PORT=%d, MASTER_USER=%s, MASTER_PASSWORD=%s, MASTER_USE_GTID=slave_pos, MASTER_CONNECT_RETRY=5",
 		sqlQuote(db.node.Link.String()), MariaDBPort, sqlQuote(ReplUser), sqlQuote(repl))

@@ -12,26 +12,29 @@ import (
 )
 
 // Node-local files. The pair key is a node-local copy (root only), so the
-// controller keeps working while MariaDB is down.
+// controller keeps working while MariaDB is down. The paths are named after
+// the product that links the module (hanode.Product; product.go).
 // The heartbeat port is HeartbeatPort (contract.go).
-const (
+var (
 	// StateFile holds what survives a restart: the terms, the data term,
-	// the maintenance mode, the peer's last values, the boot record.
-	StateFile = "/var/lib/easyopen5gs/ha/state.json"
+	// the maintenance mode, the peer's last values, the boot record
+	// (/var/lib/<product>/ha/state.json).
+	StateFile string
 	// AuditFile records the forced commands (promote --force, release
-	// --force), one JSON line each.
-	AuditFile = "/var/lib/easyopen5gs/ha/audit.log"
-	// FaultMarker: see Config.FaultMarker.
-	FaultMarker = hanode.RunDir + "/fault-exit"
-	// PairKeyFile is the 32-byte heartbeat key (64 hex characters), 0600.
-	PairKeyFile = "/etc/easyopen5gs/ha/pair.key"
+	// --force), one JSON line each (/var/lib/<product>/ha/audit.log).
+	AuditFile string
+	// FaultMarker: see Config.FaultMarker (<run dir>/fault-exit).
+	FaultMarker string
+	// PairKeyFile is the 32-byte heartbeat key (64 hex characters), 0600
+	// (/etc/<product>/ha/pair.key).
+	PairKeyFile string
 	// LegacyFenceFile held the Proxmox fencing settings of an earlier
 	// version. Fencing is gone: the controller deletes a leftover file at
-	// start.
-	LegacyFenceFile = "/etc/easyopen5gs/ha/fence.yaml"
-	// ControlSocket is the controller's HTTP API for easyopen5gs-api
-	// (root:easyopen5gs 0660).
-	ControlSocket = hanode.RunDir + "/control.sock"
+	// start (/etc/<product>/ha/fence.yaml).
+	LegacyFenceFile string
+	// ControlSocket is the controller's HTTP API for the product's API
+	// service (root:<product> 0660; <run dir>/control.sock).
+	ControlSocket string
 )
 
 // Timers are the controller's time limits. Zero fields take the
@@ -309,7 +312,11 @@ func (c *Config) fill() error {
 		c.RestartCounterDir = RestartCounterDir
 	}
 	if c.RestartCounterFiles == nil {
-		c.RestartCounterFiles = DefaultRestartCounterFiles()
+		if hanode.Current().RestartCounters {
+			c.RestartCounterFiles = DefaultRestartCounterFiles()
+		} else {
+			c.RestartCounterFiles = map[string]string{}
+		}
 	}
 	return nil
 }

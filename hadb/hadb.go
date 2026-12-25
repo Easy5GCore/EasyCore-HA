@@ -1,6 +1,7 @@
-// Package hadb is the database side of an EasyOpen5GS high-availability pair:
-// it moves this node's MariaDB (the EasyOpen5GS app database) and MongoDB (the
-// Open5GS subscribers) between the primary and the replica role and keeps the
+// Package hadb is the database side of a high-availability pair of an
+// Easy5GCore appliance: it moves this node's MariaDB (the product's databases)
+// and, for a product that has one, its MongoDB (EasyOpen5GS: the Open5GS
+// subscribers) between the primary and the replica role and keeps the
 // replica's copy current. It implements ha.Data; the controller decides, this
 // package carries the decisions out. Every method is idempotent.
 //
@@ -31,16 +32,11 @@ const (
 	// MongoPort and MariaDBPort are the database ports on every address.
 	MongoPort   = 27017
 	MariaDBPort = 3306
-	// SecretDir holds the node-local copies of the HA database passwords
-	// (0600), so replication works while the app database is down.
-	SecretDir = "/etc/easyopen5gs/ha"
 	// ReplUser replicates; AdminUser is what the active node uses to
 	// re-seed the peer's MariaDB. Both are limited to the peer's link
 	// address.
 	ReplUser  = "ha_repl"
 	AdminUser = "ha_admin"
-	// AppDatabase is the EasyOpen5GS app database MariaDB replicates.
-	AppDatabase = "easyopen5gs"
 )
 
 // Secret names (file names under SecretDir, and names in the secret store).
@@ -132,6 +128,9 @@ type Deps struct {
 	MongoDBPath string
 	// Now is the clock (time.Now when nil).
 	Now func() time.Time
+	// WithoutMongo leaves MongoDB out whatever the product says (tests;
+	// a product without MongoDB sets hanode.Product.Mongo false).
+	WithoutMongo bool
 }
 
 // DB is this node's database role manager. It implements ha.Data.
@@ -139,6 +138,10 @@ type DB struct {
 	node hanode.Node
 	d    Deps
 	log  *slog.Logger
+	// mongo: the product keeps data in MongoDB (rs0); else MariaDB alone.
+	mongo bool
+	// accounts: a re-seed copies the accounts of the replicated databases.
+	accounts bool
 }
 
 var _ ha.Data = (*DB)(nil)
@@ -155,8 +158,29 @@ const (
 	rejoinWait = 10
 )
 
-// New returns the database role manager of node.
+// ErrNoDatabase means the configured product has no database: there is
+// nothing for hadb to manage (a files-only product such as the ePDG host
+// uses package filedata instead).
+var ErrNoDatabase = errors.New("hadb: the configured product has no database (hanode.Product.Databases is empty)")
+
+// NewChecked is New for a caller that cannot rule out a product without a
+// database: it returns ErrNoDatabase instead of panicking.
+func NewChecked(node hanode.Node, d Deps) (*DB, error) {
+	if len(Databases) == 0 {
+		return nil, ErrNoDatabase
+	}
+	return New(node, d), nil
+}
+
+// New returns the database role manager of node. It panics with
+// ErrNoDatabase when the configured product has no database: that is a
+// programming error (use NewChecked, or package filedata for such a
+// product), and a manager with nothing to manage would only fail later and
+// less clearly.
 func New(node hanode.Node, d Deps) *DB {
+	if len(Databases) == 0 {
+		panic(ErrNoDatabase)
+	}
 	if d.Local == nil {
 		d.Local = newSocketSQL("/run/mysqld/mysqld.sock")
 	}
@@ -184,7 +208,7 @@ func New(node hanode.Node, d Deps) *DB {
 	if d.Now == nil {
 		d.Now = time.Now
 	}
-	return &DB{node: node, d: d, log: d.Log}
+	return &DB{node: node, d: d, log: d.Log, mongo: useMongo && !d.WithoutMongo, accounts: copyAccounts}
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) {
@@ -216,6 +240,9 @@ func (db *DB) Promote(ctx context.Context, forced bool) error {
 	if err := db.mariaPromote(ctx, forced); err != nil {
 		return fmt.Errorf("mariadb: %w", err)
 	}
+	if !db.mongo {
+		return nil
+	}
 	if err := db.mongoPromote(ctx, forced); err != nil {
 		return fmt.Errorf("mongodb: %w", err)
 	}
@@ -228,6 +255,9 @@ func (db *DB) Demote(ctx context.Context) error {
 	var errs []error
 	if err := db.mariaDemote(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("mariadb: %w", err))
+	}
+	if !db.mongo {
+		return errors.Join(errs...)
 	}
 	if err := db.mongoDemote(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("mongodb: %w", err))
@@ -243,6 +273,9 @@ func (db *DB) Follow(ctx context.Context) error {
 	if err := db.mariaFollow(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("mariadb: %w", err))
 	}
+	if !db.mongo {
+		return errors.Join(errs...)
+	}
 	if err := db.mongoFollow(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("mongodb: %w", err))
 	}
@@ -255,6 +288,9 @@ func (db *DB) Reseed(ctx context.Context) error {
 	if err := db.mariaReseed(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("mariadb: %w", err))
 	}
+	if !db.mongo {
+		return errors.Join(errs...)
+	}
 	if err := db.mongoReseed(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("mongodb: %w", err))
 	}
@@ -266,6 +302,9 @@ func (db *DB) Position(ctx context.Context) (ha.Position, error) {
 	m, err := db.mariaPosition(ctx)
 	if err != nil {
 		return ha.Position{}, fmt.Errorf("mariadb: %w", err)
+	}
+	if !db.mongo {
+		return ha.Position{MariaDB: m}, nil
 	}
 	o, err := db.mongoOptime(ctx)
 	if err != nil {
@@ -286,7 +325,7 @@ func (db *DB) CaughtUp(ctx context.Context, peer ha.Position) (bool, error) {
 			return false, err
 		}
 	}
-	if !peer.Mongo.IsZero() {
+	if !peer.Mongo.IsZero() && db.mongo {
 		o, err := db.mongoOptime(ctx)
 		if err != nil {
 			return false, fmt.Errorf("mongodb: %w", err)

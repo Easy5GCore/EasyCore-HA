@@ -143,6 +143,9 @@ func (c *Controller) alertsLocked(now time.Time) {
 	c.standLocked("pair-degraded", degraded != "" && now.Sub(c.degradedSince) >= t.Degraded, "warning",
 		"pair degraded: no eligible standby ("+degraded+")")
 
+	missing := c.role != RoleActive && c.hd.ok && len(c.hd.h.MissingImages) > 0
+	c.standLocked("image-missing", missing, "critical",
+		"a required container image is missing on this node: it cannot take the service over ("+strings.Join(c.hd.h.MissingImages, ", ")+")")
 	c.standLocked("maintenance-long", c.st.Maintenance && !c.st.MaintSince.IsZero() && now.Sub(c.st.MaintSince) > t.MaintLong, "warning",
 		"maintenance mode has been on for more than "+t.MaintLong.String())
 	c.standLocked("term-high", c.st.Term > TermAlert, "warning",

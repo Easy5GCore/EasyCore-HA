@@ -1,0 +1,21 @@
+# The HA override of the ePDG's compose file: use it as the second -f file
+# (EPDG_COMPOSE_HA). Service names must match your compose.yml: "aaa" and
+# "epdg" here.
+#
+# - restart "no": the units own the restart policy, not Docker. A container
+#   Docker would restart after a kill would come back on a node that is no
+#   longer active.
+# - cgroup_parent: every container process lives under epdgha.slice, which
+#   the controller kills as one (cgroup.kill). Needs Docker's systemd cgroup
+#   driver on cgroup v2 ("exec-opts": ["native.cgroupdriver=systemd"]).
+# - the state directory is mounted as a DIRECTORY: the GTP-C restart counter
+#   is replaced by rename, which a single-file bind mount cannot see.
+services:
+  aaa:
+    restart: "no"
+    cgroup_parent: epdgha.slice
+  epdg:
+    restart: "no"
+    cgroup_parent: epdgha.slice
+    volumes:
+      - /var/lib/epdg/state:/var/lib/epdg/state:rw

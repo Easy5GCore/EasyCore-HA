@@ -99,6 +99,7 @@ type Controller struct {
 	s1Count             int
 	degradedSince       time.Time
 	lastReconcile       time.Time
+	reconciled          time.Time // the first reconcile since the start ended
 	// followBadSince: the follow job (this standby's replication) has
 	// failed since then (zero: it works); followErr is the last error.
 	followBadSince time.Time
@@ -663,6 +664,7 @@ func (c *Controller) heartbeat() Heartbeat {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.clock.Now()
+	wd := c.wd
 	return Heartbeat{
 		Node: c.cfg.Node.ID, Boot: c.cfg.BootID, Seq: c.cfg.Seq(),
 		Role: c.role, Term: c.st.Term, DataTerm: c.st.DataTerm, ServedTerm: c.st.ServedTerm,
@@ -674,7 +676,20 @@ func (c *Controller) heartbeat() Heartbeat {
 		AskReseed: c.askLocked(now), Upstream: c.cfg.Upstream.String(), TransitBFD: c.cfg.Node.TransitBFD,
 		Maint: c.st.Maintenance, MaintVer: c.st.MaintVer,
 		GTPCRestart: c.data.restart,
+		Watchdog:    &wd, Stall: c.maxStall.Seconds(), Doing: c.doingLocked(),
 	}
+}
+
+// doingLocked words what the controller is doing for the peer's page: the
+// action in progress, or else its detail.
+func (c *Controller) doingLocked() string {
+	if j := c.action; j != nil {
+		if j.reason != "" {
+			return j.kind + ": " + j.reason
+		}
+		return j.kind
+	}
+	return c.detail
 }
 
 // kickSend sends a heartbeat now (a role change), not at the next tick.
@@ -735,6 +750,7 @@ func (c *Controller) Status() Status {
 		pv.IdentityOK = c.ident != "" && h.Identity == c.ident
 		pv.Position, pv.Health = h.Position, h.Health
 		pv.Upstream, pv.TransitBFD, pv.NeedReseed = h.Upstream, h.TransitBFD, h.NeedReseed
+		pv.Watchdog, pv.MaxStall, pv.Doing = h.Watchdog, h.Stall, h.Doing
 	}
 	rs := RoutingStatus{Known: c.routingKnownLocked(now), ReadAt: wall(c.rd.at), Upstream: c.cfg.Upstream.String()}
 	if c.rd.ok {

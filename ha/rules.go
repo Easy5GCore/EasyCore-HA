@@ -213,6 +213,10 @@ func (c *Controller) lsdbTermLocked() uint64 {
 	return t
 }
 
+// ospfDefaultCost is FRR's interface cost when none is set: what a node
+// that does not run the controller announces its floating addresses with.
+const ospfDefaultCost = 10
+
 // servedFromLSDBLocked: a term carried by the unheard peer's floating stubs
 // served (a stub means that term reached its addresses).
 func (c *Controller) servedFromLSDBLocked(alive, rKnown bool) {
@@ -226,6 +230,15 @@ func (c *Controller) servedFromLSDBLocked(alive, rKnown bool) {
 		if hb.Role == RoleActive && c.rd.asm.PeerHolds && p.Cost != FloatingCost(hb.Term) {
 			c.raiseLocked("peer-cost", "warning", fmt.Sprintf("the active peer announces floating cost %d, its term %d means %d", p.Cost, hb.Term, FloatingCost(hb.Term)), time.Minute)
 		}
+		return
+	}
+	if p.Cost == ospfDefaultCost {
+		// Not an active node's cost: the peer announces the floating
+		// addresses without the HA controller (a host not converted to
+		// the pair yet, its addresses configured statically).
+		msg := fmt.Sprintf("the peer announces the floating addresses at OSPF's default cost %d: it does not run the HA controller (not converted to the pair yet?); its stubs carry no term", ospfDefaultCost)
+		c.raiseLocked("peer-default-cost", "warning", msg, 10*time.Minute)
+		c.logOnceLocked("implausible", slog.LevelWarn, msg)
 		return
 	}
 	t, ok := TermOfCost(p.Cost)
@@ -272,6 +285,8 @@ func (c *Controller) eligibleLocked(now time.Time) (bool, string) {
 		return false, "the health reading is unknown"
 	case !h.OK:
 		return false, "not healthy: " + h.Detail
+	case len(h.MissingImages) > 0:
+		return false, "Image Missing: " + strings.Join(h.MissingImages, ", ")
 	case len(inv) > 0:
 		return false, "HA invariant: " + strings.Join(inv, "; ")
 	case c.peer.heard && c.peer.hb.Identity != "" && !c.identityOKLocked():
@@ -501,7 +516,7 @@ func (c *Controller) faultReasonLocked(now time.Time) string {
 		return c.peer.protoWhy
 	case !c.peer.badAt.IsZero() && now.Sub(c.peer.badAt) < c.cfg.Timers.PeerLost:
 		return c.peer.badWhy
-	case c.healthKnownLocked(now) && !c.hd.h.OK:
+	case c.healthKnownLocked(now) && !c.hd.h.OK && c.healthSettledLocked(now):
 		d := c.hd.h.Detail
 		if d == "" {
 			d = "not healthy"

@@ -1,7 +1,9 @@
-// Package hanode is a node's own identity in an EasyOpen5GS high-availability
-// pair: the values that differ between the two VMs of a pair and therefore
-// never come from the replicated database. /etc/easyopen5gs/node.yaml is the
-// authority; a host without the file is a single node (no HA).
+// Package hanode is a node's own identity in a high-availability pair of an
+// Easy5GCore appliance: the values that differ between the two VMs of a pair
+// and therefore never come from the replicated database.
+// /etc/<product>/node.yaml is the authority; a host without the file is a
+// single node (no HA). The product that links the module names the paths
+// (product.go).
 package hanode
 
 import (
@@ -13,26 +15,32 @@ import (
 	"github.com/goccy/go-yaml"
 )
 
-// Path is the node identity file.
-const Path = "/etc/easyopen5gs/node.yaml"
+// Path is the node identity file (/etc/<product>/node.yaml; product.go).
+var Path string
 
 // Runtime paths of the activation state. They live under /run (tmpfs), so a
-// rebooted node always comes back with nothing active: fail-closed.
-const (
-	RunDir = "/run/easyopen5gs/ha"
+// rebooted node always comes back with nothing active: fail-closed. The
+// product-named ones are set from the product (product.go).
+var (
+	// RunDir is /run/<product>/ha.
+	RunDir string
 	// ActiveMarker exists only while this node is the active node. The
 	// HA-managed units carry ConditionPathExists on it.
-	ActiveMarker = RunDir + "/active"
+	ActiveMarker string
+	// ActiveTarget pulls in every HA-managed unit (<product>-ha-active.target).
+	ActiveTarget string
+	// RenderUnit renders a standby node's files from the replicated data (a
+	// oneshot, on a timer, skipped while ActiveMarker exists). A promotion
+	// stops it: the controller owns the host from then on
+	// (<product>-ha-render.service).
+	RenderUnit string
+)
+
+const (
 	// NetworkDropinDir is where the floating service addresses are written,
 	// as networkd drop-ins of the persistent .network files
 	// (<NetworkDropinDir>/<file>.network.d/ha.conf).
 	NetworkDropinDir = "/run/systemd/network"
-	// ActiveTarget pulls in every HA-managed unit.
-	ActiveTarget = "easyopen5gs-ha-active.target"
-	// RenderUnit renders a standby node's files from the replicated data (a
-	// oneshot, on a timer, skipped while ActiveMarker exists). A promotion
-	// stops it: the controller owns the host from then on.
-	RenderUnit = "easyopen5gs-ha-render.service"
 )
 
 // ID names a node within its pair.

@@ -1,0 +1,8 @@
+[Unit]
+Description=ePDG containers (every process of the pair's services lives here)
+Documentation=https://github.com/Easy5GCore/EasyCore-HA
+
+# The compose override puts both containers under this slice (cgroup_parent),
+# so the controller can kill them all at once through
+# /sys/fs/cgroup/epdgha.slice/cgroup.kill, even with a hung dockerd.
+[Slice]

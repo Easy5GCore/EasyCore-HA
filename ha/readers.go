@@ -30,6 +30,7 @@ type routingReading struct {
 
 type healthReading struct {
 	ok        bool
+	from      time.Time // when the reading started
 	at        time.Time
 	attemptAt time.Time
 	err       error
@@ -103,6 +104,7 @@ func (c *Controller) readRouting(ctx context.Context) {
 // readHealth takes one health reading: units and invariants, the write
 // probe on the active node, the clock's sync state (an alert only).
 func (c *Controller) readHealth(ctx context.Context) {
+	from := c.clock.Now()
 	c.mu.Lock()
 	role := c.role
 	c.mu.Unlock()
@@ -129,7 +131,7 @@ func (c *Controller) readHealth(ctx context.Context) {
 		return
 	}
 	c.logOnceLocked("health", slog.LevelInfo, "")
-	c.hd.ok, c.hd.at, c.hd.h = true, now, h
+	c.hd.ok, c.hd.from, c.hd.at, c.hd.h = true, from, now, h
 	c.hd.probeErr = probeErr
 	if probeErr != nil {
 		if c.probeBadSince.IsZero() {
@@ -178,6 +180,19 @@ func (c *Controller) routingKnownLocked(now time.Time) bool {
 
 func (c *Controller) healthKnownLocked(now time.Time) bool {
 	return c.hd.ok && c.hd.err == nil && now.Sub(c.hd.at) <= c.cfg.Timers.HealthStale
+}
+
+// healthSettledLocked: the health reading may fault this node. The first
+// reading runs before the first reconcile has set the role's host state (a
+// standby's egress guard is still off), so a reading that started before that
+// reconcile ended says nothing about a fault: the node is starting. A reconcile
+// that never completes does not hide a real fault: after the start-up grace
+// the reading counts anyway.
+func (c *Controller) healthSettledLocked(now time.Time) bool {
+	if !c.reconciled.IsZero() && c.hd.from.After(c.reconciled) {
+		return true
+	}
+	return now.Sub(c.start) >= c.grace()
 }
 
 // ------------------------------------------------------------- the peer

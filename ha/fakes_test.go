@@ -279,6 +279,9 @@ type fakeNetwork struct {
 	calls      []string
 	errs       map[string]error
 	onActivate func(cost int)
+	// guardCounts: like the real ePDG, a node that holds nothing is healthy
+	// only with the egress guard on (Standby sets it).
+	guardCounts bool
 }
 
 func newFakeNetwork(id string, rid netip.Addr, w *world, obs *observer, blk *blocker) *fakeNetwork {
@@ -307,10 +310,13 @@ func (n *fakeNetwork) Routing(context.Context) (Routing, error) {
 	return Routing{LSDB: n.w.lsdb(), Floating: slices.Clone(testFloating), Local: local, DR: dr}, nil
 }
 
-func (n *fakeNetwork) Health(context.Context, Role, time.Duration) (Health, error) {
+func (n *fakeNetwork) Health(_ context.Context, role Role, _ time.Duration) (Health, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	h := n.health
+	if n.guardCounts && !n.guard && (role == RoleStandby || role == RoleFault) {
+		h.OK, h.Detail = false, "the egress guard is off"
+	}
 	h.Guard = map[bool]string{true: "on", false: "off"}[n.guard]
 	return h, n.healthErr
 }
