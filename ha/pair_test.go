@@ -446,12 +446,14 @@ func TestPairSilentButRouted(t *testing.T) {
 	p.steady()
 	p.relays[pathLink].cut(true)
 	p.relays[pathMgmt].cut(true)
-	time.Sleep(3 * time.Second)
+	// The alert comes once both paths are seen lost: wait for it (a fixed
+	// sleep flaked under a loaded test run), then hold the roles a while.
+	eventually(t, 10*time.Second, "the peer-silent-routed alert", func() bool {
+		return slices.ContainsFunc(p.b.c.Status().Alerts, func(a Alert) bool { return a.Key == "peer-silent-routed" })
+	})
+	time.Sleep(time.Second)
 	if !roles(p, RoleActive, RoleStandby)() {
 		t.Fatal(p.desc())
-	}
-	if !slices.ContainsFunc(p.b.c.Status().Alerts, func(a Alert) bool { return a.Key == "peer-silent-routed" }) {
-		t.Fatal("no peer-silent-routed alert")
 	}
 	p.check()
 }
