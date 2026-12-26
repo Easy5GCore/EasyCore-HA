@@ -390,8 +390,17 @@ func (c *Controller) stepStandbyLocked(now time.Time) {
 		return
 	}
 	c.eligible, c.notEligible = c.eligibleLocked(now)
-	c.xNow = c.routingKnownLocked(now) && c.rd.asm.Exclusive()
 	trig, release := c.triggerLocked(now)
+	// X. A planned release waives PeerHolds only: the peer's signed Released
+	// flag is set after its guard is on and its addresses are off, so a stub
+	// it still has in the LSDB (LSA throttling) is stale, not a second
+	// holder. Attached and no foreign holder still apply. Every other
+	// trigger keeps the full X.
+	c.xNow = c.routingKnownLocked(now) && c.rd.asm.Exclusive()
+	if release && !c.xNow && c.routingKnownLocked(now) {
+		a := c.rd.asm
+		c.xNow = a.Attached && len(a.Foreign) == 0
+	}
 	if trig != "" && !release && c.st.Maintenance {
 		trig = ""
 		c.setDetailLocked("maintenance mode: no failover")
@@ -447,7 +456,7 @@ func (c *Controller) stepStandbyLocked(now time.Time) {
 	if behind {
 		c.raiseLocked("data-behind", "critical", "promoted with replication behind the peer's last position (data grace passed); the peer's newer data is archived when it returns", time.Hour)
 	}
-	c.startPromotionLocked(trig, c.forcedLocked(now), false)
+	c.startPromotionLocked(trig, c.forcedLocked(now), false, release)
 }
 
 // forcedLocked: the databases are taken over without the peer (it is not

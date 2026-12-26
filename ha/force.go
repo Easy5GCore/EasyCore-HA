@@ -124,7 +124,7 @@ func (c *Controller) runForceLocked(f *forceRequest) {
 			c.raiseLocked("data-behind", "critical", "forced promotion with an old data term", time.Hour)
 		}
 		c.log.Warn(why)
-		c.startPromotionLocked(why, c.forcedLocked(now), f.OverrideRouting)
+		c.startPromotionLocked(why, c.forcedLocked(now), f.OverrideRouting, false)
 		reply(true, why)
 	case "release":
 		if c.role != RoleActive {

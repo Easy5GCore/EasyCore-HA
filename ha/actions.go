@@ -28,14 +28,15 @@ const (
 )
 
 type job struct {
-	kind     string
-	reason   string
-	tok      *token
-	cancel   context.CancelFunc
-	started  time.Time
-	deadline time.Time // zero: no deadline (background)
-	done     chan struct{}
-	err      error // set before done is closed
+	waivePeer bool // planned release: the fresh X reading waives PeerHolds
+	kind      string
+	reason    string
+	tok       *token
+	cancel    context.CancelFunc
+	started   time.Time
+	deadline  time.Time // zero: no deadline (background)
+	done      chan struct{}
+	err       error // set before done is closed
 
 	abandonedAt time.Time
 	// Promotion.
@@ -363,13 +364,13 @@ func (c *Controller) finishBackgroundLocked(j *job, now time.Time) {
 // term) + 1, written durably first; databases; GTP-C restart counters; a
 // fresh LSDB reading must still give X; guard off; addresses, the cost
 // 60000 - term, the target.
-func (c *Controller) startPromotionLocked(reason string, forced, override bool) {
+func (c *Controller) startPromotionLocked(reason string, forced, override, waivePeer bool) {
 	term := max(c.st.Term, c.st.PeerTerm, c.st.ServedTerm, c.lsdbTermLocked()) + 1
 	c.st.Term = term
 	c.released = false
 	c.confirmSince = time.Time{}
 	c.setRoleLocked(RolePromoting, reason)
-	j := &job{kind: "promotion", reason: reason, term: term, forced: forced, override: override,
+	j := &job{kind: "promotion", waivePeer: waivePeer, reason: reason, term: term, forced: forced, override: override,
 		deadline: c.clock.Now().Add(c.cfg.Timers.Promotion)}
 	c.launchLocked(j, c.cfg.Timers.Promotion+c.cfg.Timers.Kill, c.runPromotion)
 }
@@ -392,7 +393,7 @@ func (c *Controller) runPromotion(ctx context.Context, j *job) error {
 			j.xLost.Store(true)
 			return fmt.Errorf("the fresh routing reading failed: %w", err)
 		}
-		if a := c.assess(r); !a.Exclusive() {
+		if a := c.assess(r); !a.Exclusive() && !(j.waivePeer && a.Attached && len(a.Foreign) == 0) {
 			j.xLost.Store(true)
 			return errors.New("the fresh routing reading no longer shows this node exclusive")
 		}

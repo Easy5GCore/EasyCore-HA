@@ -84,10 +84,7 @@ func TestFaultExitStartsFault(t *testing.T) {
 // peer's stubs are still routed, then the short release Confirm, then the term and cost.
 func TestPromoteOnRelease(t *testing.T) {
 	r := standbyBehind(t)
-	r.run(2*time.Second, r.beats(releasedPeer(1)))
-	r.wantRole(RoleStandby) // its stubs are still in the LSDB (LSA throttle)
-	r.peerW(func(n *wnode) { n.cost = 0 })
-	start := r.clk.Now()
+	start := r.clk.Now() // the peer's stubs are still in the LSDB (LSA throttle)
 	if !r.until(10*time.Second, r.beats(releasedPeer(1)), isActive(r)) {
 		r.wantRole(RoleActive)
 	}
@@ -107,6 +104,46 @@ func TestPromoteOnRelease(t *testing.T) {
 	st, _ := ReadState(r.cfg.StateFile)
 	if st.Term != 2 || st.DataTerm != 2 {
 		t.Fatalf("persisted %+v", st)
+	}
+}
+
+// A release waives PeerHolds only: the stale stub does not delay the
+// promotion beyond the release Confirm.
+func TestReleaseStaleStubPromotesFast(t *testing.T) {
+	r := standbyBehind(t)
+	start := r.clk.Now()
+	if !r.until(3*time.Second, r.beats(releasedPeer(1)), isActive(r)) {
+		r.wantRole(RoleActive)
+	}
+	if el := r.clk.Now().Sub(start); el > 2*time.Second {
+		t.Fatalf("promoted %s after the release with a stale stub, want within 2 s", el)
+	}
+}
+
+// Without the Released flag the full X holds: a stub keeps the standby from
+// promoting on a lost-hold peer; once the stub is gone it promotes.
+func TestNoReleaseKeepsFullX(t *testing.T) {
+	r := standbyBehind(t)
+	lost := func(h *Heartbeat) { h.Role, h.Term, h.LostHold = RoleStandby, 1, true }
+	r.run(10*time.Second, r.beats(lost))
+	r.wantRole(RoleStandby)
+	r.peerW(func(n *wnode) { n.cost = 0 })
+	if !r.until(10*time.Second, r.beats(lost), isActive(r)) {
+		r.wantRole(RoleActive)
+	}
+}
+
+// A Released flag whose heartbeat signature fails is ignored.
+func TestForgedReleaseIgnored(t *testing.T) {
+	r := standbyBehind(t)
+	for i := 0; i < 50; i++ {
+		r.clk.Advance(100 * time.Millisecond)
+		r.deliver(r.peerHB(releasedPeer(1)), []byte("wrong-key-wrong-key-wrong-key-00"))
+		r.deliver(r.peerHB(activePeer(1)), nil)
+		r.tick()
+	}
+	if got := r.c.Role(); got == RoleActive || got == RolePromoting {
+		t.Fatalf("a forged release promoted: %s", got)
 	}
 }
 
