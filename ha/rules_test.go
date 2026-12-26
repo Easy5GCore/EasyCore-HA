@@ -81,7 +81,7 @@ func TestFaultExitStartsFault(t *testing.T) {
 }
 
 // Switchover (D5 on the peer, Gone by release here): no promotion while the
-// peer's stubs are still routed, then Confirm, then the term and cost.
+// peer's stubs are still routed, then the short release Confirm, then the term and cost.
 func TestPromoteOnRelease(t *testing.T) {
 	r := standbyBehind(t)
 	r.run(2*time.Second, r.beats(releasedPeer(1)))
@@ -91,8 +91,8 @@ func TestPromoteOnRelease(t *testing.T) {
 	if !r.until(10*time.Second, r.beats(releasedPeer(1)), isActive(r)) {
 		r.wantRole(RoleActive)
 	}
-	if el := r.clk.Now().Sub(start); el < 6*time.Second || el > 7*time.Second {
-		t.Fatalf("promoted %s after X held, want Confirm (6 s)", el)
+	if el := r.clk.Now().Sub(start); el < releaseConfirm || el > releaseConfirm+time.Second {
+		t.Fatalf("promoted %s after X held, want the release Confirm (%s)", el, releaseConfirm)
 	}
 	if r.c.Term() != 2 || r.w.get(r.cfg.Node.Transit).cost != FloatingCost(2) {
 		t.Fatalf("term %d, announced cost %d", r.c.Term(), r.w.get(r.cfg.Node.Transit).cost)
@@ -1183,7 +1183,9 @@ func TestMaintenanceNoActiveReapply(t *testing.T) {
 // which, and raises an alert; it is eligible again once the image is there.
 func TestMissingImageMakesStandbyNotEligible(t *testing.T) {
 	r := standbyBehind(t)
-	r.net.set(func(n *fakeNetwork) { n.health = Health{OK: true, MissingImages: []string{"vowifi-epdg:easycore-e9f5419"}} })
+	r.net.set(func(n *fakeNetwork) {
+		n.health = Health{OK: true, MissingImages: []string{"vowifi-epdg:easycore-e9f5419"}}
+	})
 	r.run(8*time.Second, r.beats(activePeer(1)))
 	st := r.c.Status()
 	if st.Eligible || st.NotEligible != "Image Missing: vowifi-epdg:easycore-e9f5419" {

@@ -376,6 +376,10 @@ func (c *Controller) triggerLocked(now time.Time) (string, bool) {
 	return "", false
 }
 
+// releaseConfirm is the Confirm window for the release trigger (a planned
+// switchover); every other trigger keeps Timers.Confirm.
+const releaseConfirm = time.Second
+
 func (c *Controller) stepStandbyLocked(now time.Time) {
 	if why := c.faultReasonLocked(now); why != "" {
 		c.setRoleLocked(RoleFault, why)
@@ -429,7 +433,14 @@ func (c *Controller) stepStandbyLocked(now time.Time) {
 	if c.confirmSince.IsZero() {
 		c.confirmSince = now
 	}
-	if now.Sub(c.confirmSince) < c.cfg.Timers.Confirm {
+	// A planned release is the peer's own signed word that it gave the service
+	// up (guard on, addresses off) and X already holds: nothing to debounce
+	// but one reading, so it waits releaseConfirm, not Confirm.
+	confirm := c.cfg.Timers.Confirm
+	if release && confirm > releaseConfirm {
+		confirm = releaseConfirm
+	}
+	if now.Sub(c.confirmSince) < confirm {
 		c.setDetailLocked(trig + "; confirming")
 		return
 	}
