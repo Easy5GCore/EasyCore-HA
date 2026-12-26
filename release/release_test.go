@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,7 +89,7 @@ func release(t *testing.T, prefix string, files map[string]string) fixture {
 
 func receive(t *testing.T, b []byte) *Received {
 	t.Helper()
-	r, err := Receive(bytes.NewReader(b), filepath.Join(t.TempDir(), "up"), 0, -1)
+	r, err := Receive(bytes.NewReader(b), filepath.Join(tempDir(t), "up"), 0, -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +109,7 @@ var payload = map[string]string{"install.sh": "#!/bin/sh\n", "bin/app": "binary"
 func TestStageSigned(t *testing.T) {
 	for _, prefix := range []string{"", "easyims-1.2.0/"} {
 		fx := release(t, prefix, payload)
-		root := t.TempDir()
+		root := tempDir(t)
 		st, err := Stage(receive(t, fx.tarball), root, Policy{Keys: ring(t, fx.pub)}, Limits{})
 		if err != nil {
 			t.Fatalf("prefix %q: %v", prefix, err)
@@ -157,7 +158,7 @@ func TestStageTrustFailures(t *testing.T) {
 		{"header sig wrong", Policy{Keys: ring(t, fx.pub), Signature: make([]byte, 64)}, ErrBadSignature},
 	}
 	for _, c := range cases {
-		root := t.TempDir()
+		root := tempDir(t)
 		_, err := Stage(rcv, root, c.pol, Limits{})
 		if !errors.Is(err, c.want) {
 			t.Errorf("%s: %v", c.name, err)
@@ -169,7 +170,7 @@ func TestStageTrustFailures(t *testing.T) {
 	// A header signature that is right wins over a bad one in the tarball.
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	good := ed25519.Sign(priv, fx.mj)
-	st, err := Stage(rcv, t.TempDir(), Policy{Keys: ring(t, pub), Signature: []byte(base64.StdEncoding.EncodeToString(good))}, Limits{})
+	st, err := Stage(rcv, tempDir(t), Policy{Keys: ring(t, pub), Signature: []byte(base64.StdEncoding.EncodeToString(good))}, Limits{})
 	if err != nil || st.SignedBy != "org" {
 		t.Fatal(err)
 	}
@@ -183,10 +184,10 @@ func TestStagePinnedAndUnsigned(t *testing.T) {
 		es = append(es, tf{name: p, body: b})
 	}
 	rcv := receive(t, buildTar(t, es))
-	if _, err := Stage(rcv, t.TempDir(), Policy{Keys: NewKeyring()}, Limits{}); !errors.Is(err, ErrUnsigned) {
+	if _, err := Stage(rcv, tempDir(t), Policy{Keys: NewKeyring()}, Limits{}); !errors.Is(err, ErrUnsigned) {
 		t.Fatalf("unsigned, no pin: %v", err)
 	}
-	st, err := Stage(rcv, t.TempDir(), Policy{PinnedSHA256: strings.ToUpper(rcv.SHA256)}, Limits{})
+	st, err := Stage(rcv, tempDir(t), Policy{PinnedSHA256: strings.ToUpper(rcv.SHA256)}, Limits{})
 	if err != nil || !st.Pinned || st.SignedBy != "" {
 		t.Fatalf("%+v %v", st, err)
 	}
@@ -200,7 +201,7 @@ func TestTamperedManifest(t *testing.T) {
 	for p, b := range payload {
 		es = append(es, tf{name: p, body: b})
 	}
-	_, err := Stage(receive(t, buildTar(t, es)), t.TempDir(), Policy{Keys: ring(t, fx.pub)}, Limits{})
+	_, err := Stage(receive(t, buildTar(t, es)), tempDir(t), Policy{Keys: ring(t, fx.pub)}, Limits{})
 	if !errors.Is(err, ErrBadSignature) {
 		t.Fatal(err)
 	}
@@ -215,7 +216,7 @@ func TestTamperedPayload(t *testing.T) {
 		}
 		es = append(es, tf{name: p, body: b})
 	}
-	root := t.TempDir()
+	root := tempDir(t)
 	_, err := Stage(receive(t, buildTar(t, es)), root, Policy{Keys: ring(t, fx.pub)}, Limits{})
 	if !errors.Is(err, ErrBadArchive) || !strings.Contains(err.Error(), "bin/app") {
 		t.Fatal(err)
@@ -236,7 +237,7 @@ func TestMissingAndExtraFiles(t *testing.T) {
 	}
 	extra = append(extra, tf{name: "extra.sh", body: "x"})
 	for name, es := range map[string][]tf{"missing": missing, "extra": extra} {
-		_, err := Stage(receive(t, buildTar(t, es)), t.TempDir(), Policy{Keys: ring(t, fx.pub)}, Limits{})
+		_, err := Stage(receive(t, buildTar(t, es)), tempDir(t), Policy{Keys: ring(t, fx.pub)}, Limits{})
 		if !errors.Is(err, ErrBadArchive) {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -259,7 +260,7 @@ func TestPathTraversalAndLinks(t *testing.T) {
 		"backslash": {name: `a\..\b`, body: "x"},
 	}
 	for name, e := range bad {
-		root := t.TempDir()
+		root := tempDir(t)
 		es := append(append([]tf{}, head...), e)
 		_, err := Stage(receive(t, buildTar(t, es)), root, Policy{Keys: ring(t, fx.pub)}, Limits{})
 		if !errors.Is(err, ErrBadArchive) {
@@ -286,18 +287,18 @@ func TestManifestPathTraversal(t *testing.T) {
 
 func TestLimits(t *testing.T) {
 	fx := release(t, "", payload)
-	_, err := Stage(receive(t, fx.tarball), t.TempDir(), Policy{Keys: ring(t, fx.pub)}, Limits{MaxFiles: 2})
+	_, err := Stage(receive(t, fx.tarball), tempDir(t), Policy{Keys: ring(t, fx.pub)}, Limits{MaxFiles: 2})
 	if !errors.Is(err, ErrBadArchive) {
 		t.Fatal(err)
 	}
-	_, err = Stage(receive(t, fx.tarball), t.TempDir(), Policy{Keys: ring(t, fx.pub)}, Limits{MaxBytes: 5})
+	_, err = Stage(receive(t, fx.tarball), tempDir(t), Policy{Keys: ring(t, fx.pub)}, Limits{MaxBytes: 5})
 	if !errors.Is(err, ErrBadArchive) {
 		t.Fatal(err)
 	}
 }
 
 func TestReceiveCap(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "up")
+	dir := filepath.Join(tempDir(t), "up")
 	if _, err := Receive(strings.NewReader(strings.Repeat("x", 101)), dir, 100, -1); !errors.Is(err, ErrTooLarge) {
 		t.Fatal(err)
 	}
@@ -326,7 +327,7 @@ func (zeros) Read(p []byte) (int, error) { return len(p), nil }
 
 func TestKeyringFormats(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	dir := t.TempDir()
+	dir := tempDir(t)
 	os.WriteFile(filepath.Join(dir, "a.pub"), []byte(base64.StdEncoding.EncodeToString(pub)+" org key\n"), 0o644)
 	os.WriteFile(filepath.Join(dir, "b.pub"), []byte(hex.EncodeToString(pub)), 0o644)
 	os.WriteFile(filepath.Join(dir, "ignored.txt"), []byte("junk"), 0o644)
@@ -419,7 +420,7 @@ func TestCompareAndInstallable(t *testing.T) {
 }
 
 func TestStore(t *testing.T) {
-	s := &Store{Root: filepath.Join(t.TempDir(), "releases")}
+	s := &Store{Root: filepath.Join(tempDir(t), "releases")}
 	fx := release(t, "", payload)
 	st, err := Stage(receive(t, fx.tarball), s.Root, Policy{Keys: ring(t, fx.pub)}, Limits{})
 	if err != nil {
@@ -500,7 +501,7 @@ func TestStore(t *testing.T) {
 }
 
 func TestDeleteLockedTree(t *testing.T) {
-	s := &Store{Root: t.TempDir()}
+	s := &Store{Root: tempDir(t)}
 	fx := release(t, "", payload)
 	if _, err := Stage(receive(t, fx.tarball), s.Root, Policy{Keys: ring(t, fx.pub)}, Limits{}); err != nil {
 		t.Fatal(err)
@@ -511,4 +512,21 @@ func TestDeleteLockedTree(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(s.Root, "1.2.0")); err == nil {
 		t.Fatal("still there")
 	}
+}
+
+// tempDir is t.TempDir for trees Stage makes read-only: it makes them
+// writable again before the testing package removes them, which a non-root
+// user (CI) otherwise cannot.
+func tempDir(t *testing.T) string {
+	t.Helper()
+	d := t.TempDir()
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(d, func(p string, e fs.DirEntry, err error) error {
+			if err == nil && e.IsDir() {
+				_ = os.Chmod(p, 0o755)
+			}
+			return nil
+		})
+	})
+	return d
 }
