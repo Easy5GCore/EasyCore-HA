@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Easy5GCore/EasyCore-HA/ha"
+	"github.com/Easy5GCore/EasyCore-HA/signedreq"
 )
 
 var testPairKey = bytes.Repeat([]byte{0x42}, ha.KeySize)
@@ -62,9 +63,9 @@ func signed(key []byte, at time.Time, nonce string, body string) *http.Request {
 	req := httptest.NewRequest(http.MethodPost, switchoverPath, strings.NewReader(body))
 	req.RemoteAddr = "192.0.2.50:41000"
 	ts := strconv.FormatInt(at.Unix(), 10)
-	req.Header.Set(headerTime, ts)
-	req.Header.Set(headerNonce, nonce)
-	req.Header.Set(headerSignature, requestMAC(key, http.MethodPost, switchoverPath, ts, nonce, []byte(body)))
+	req.Header.Set(signedreq.HeaderTime, ts)
+	req.Header.Set(signedreq.HeaderNonce, nonce)
+	req.Header.Set(signedreq.HeaderSignature, signedreq.RequestMAC(key, http.MethodPost, switchoverPath, ts, nonce, []byte(body)))
 	return req
 }
 
@@ -77,7 +78,7 @@ func (f *swFixture) do(t *testing.T, req *http.Request) (int, switchoverReply) {
 		t.Fatalf("answer %d %q: %v", rec.Code, rec.Body.String(), err)
 	}
 	// Every answer is signed for the request's nonce.
-	if got, want := rec.Header().Get(headerSignature), replyMAC(f.sw.key, req.Header.Get(headerNonce), rec.Code, rec.Body.Bytes()); got != want {
+	if got, want := rec.Header().Get(signedreq.HeaderSignature), signedreq.ReplyMAC(f.sw.ver.Key, req.Header.Get(signedreq.HeaderNonce), rec.Code, rec.Body.Bytes()); got != want {
 		t.Fatalf("reply signature %q, want %q", got, want)
 	}
 	return rec.Code, rep
@@ -86,24 +87,24 @@ func (f *swFixture) do(t *testing.T, req *http.Request) (int, switchoverReply) {
 const toA = `{"node":"a","user":"pat","origin":"EasyOpen5GS core-a","via":"EasyIMS ims-a"}`
 
 func TestSwitchoverKeyIsDerivedAndNamed(t *testing.T) {
-	k := switchoverKey(testPairKey)
+	k := signedreq.DeriveKey(testPairKey)
 	if len(k) != 32 || bytes.Equal(k, testPairKey) {
 		t.Fatal("the switchover key must be a 32-byte derivation, never the pair key")
 	}
-	if !bytes.Equal(k, switchoverKey(testPairKey)) {
+	if !bytes.Equal(k, signedreq.DeriveKey(testPairKey)) {
 		t.Fatal("both nodes must derive the same key")
 	}
-	if id := switchoverKeyID(k); len(id) != 16 || strings.Contains(hex.EncodeToString(k), id) {
+	if id := signedreq.KeyID(k); len(id) != 16 || strings.Contains(hex.EncodeToString(k), id) {
 		t.Fatalf("key id %q", id)
 	}
-	if bytes.Equal(switchoverKey(bytes.Repeat([]byte{1}, 32)), k) {
+	if bytes.Equal(signedreq.DeriveKey(bytes.Repeat([]byte{1}, 32)), k) {
 		t.Fatal("another pair key must give another switchover key")
 	}
 }
 
 func TestSignedSwitchoverStartsAndAudits(t *testing.T) {
 	f := newSW(t)
-	code, rep := f.do(t, signed(f.sw.key, f.now, newNonce(t), toA))
+	code, rep := f.do(t, signed(f.sw.ver.Key, f.now, newNonce(t), toA))
 	if code != http.StatusOK || !rep.Accepted || rep.Code != "started" || rep.Node != "b" || rep.Role != "active" || f.calls != 1 {
 		t.Fatalf("%d %+v calls %d", code, rep, f.calls)
 	}
@@ -123,16 +124,16 @@ func TestSignedSwitchoverRefusesWhatIsNotAuthentic(t *testing.T) {
 	cases := map[string]*http.Request{
 		// The pair key itself is not the switchover key.
 		"pair key":     signed(testPairKey, f.now, nonce, toA),
-		"another pair": signed(switchoverKey(bytes.Repeat([]byte{7}, 32)), f.now, nonce, toA),
-		"stale":        signed(f.sw.key, f.now.Add(-2*time.Minute), nonce, toA),
-		"future":       signed(f.sw.key, f.now.Add(2*time.Minute), nonce, toA),
-		"short nonce":  signed(f.sw.key, f.now, "abcd", toA),
+		"another pair": signed(signedreq.DeriveKey(bytes.Repeat([]byte{7}, 32)), f.now, nonce, toA),
+		"stale":        signed(f.sw.ver.Key, f.now.Add(-2*time.Minute), nonce, toA),
+		"future":       signed(f.sw.ver.Key, f.now.Add(2*time.Minute), nonce, toA),
+		"short nonce":  signed(f.sw.ver.Key, f.now, "abcd", toA),
 	}
-	tampered := signed(f.sw.key, f.now, nonce, toA)
+	tampered := signed(f.sw.ver.Key, f.now, nonce, toA)
 	tampered.Body = io.NopCloser(strings.NewReader(`{"node":"b","user":"pat","origin":"x","via":"y"}`))
 	cases["tampered body"] = tampered
 	unsigned := httptest.NewRequest(http.MethodPost, switchoverPath, strings.NewReader(toA))
-	unsigned.Header.Set(headerNonce, nonce)
+	unsigned.Header.Set(signedreq.HeaderNonce, nonce)
 	cases["unsigned"] = unsigned
 	for name, req := range cases {
 		code, rep := f.do(t, req)
@@ -148,16 +149,16 @@ func TestSignedSwitchoverRefusesWhatIsNotAuthentic(t *testing.T) {
 func TestSignedSwitchoverRefusesAReplay(t *testing.T) {
 	f := newSW(t)
 	nonce := newNonce(t)
-	if code, _ := f.do(t, signed(f.sw.key, f.now, nonce, toA)); code != http.StatusOK {
+	if code, _ := f.do(t, signed(f.sw.ver.Key, f.now, nonce, toA)); code != http.StatusOK {
 		t.Fatal(code)
 	}
-	code, rep := f.do(t, signed(f.sw.key, f.now.Add(time.Second), nonce, toA))
+	code, rep := f.do(t, signed(f.sw.ver.Key, f.now.Add(time.Second), nonce, toA))
 	if code != http.StatusUnauthorized || !strings.Contains(rep.Reason, "replayed") || f.calls != 1 {
 		t.Fatalf("replay: %d %+v calls %d", code, rep, f.calls)
 	}
 	// Past twice the window the nonce is forgotten, but the window refuses it.
-	f.now = f.now.Add(3 * switchoverWindow)
-	if code, _ := f.do(t, signed(f.sw.key, f.now.Add(-3*switchoverWindow), nonce, toA)); code != http.StatusUnauthorized {
+	f.now = f.now.Add(3 * signedreq.Window)
+	if code, _ := f.do(t, signed(f.sw.ver.Key, f.now.Add(-3*signedreq.Window), nonce, toA)); code != http.StatusUnauthorized {
 		t.Fatal(code)
 	}
 }
@@ -189,7 +190,7 @@ func TestSignedSwitchoverChecksTheTarget(t *testing.T) {
 		if c.mod != nil {
 			c.mod(f)
 		}
-		code, rep := f.do(t, signed(f.sw.key, f.now, newNonce(t), c.body))
+		code, rep := f.do(t, signed(f.sw.ver.Key, f.now, newNonce(t), c.body))
 		if code != c.code || rep.Code != c.reply || !strings.Contains(rep.Reason, c.reason) {
 			t.Errorf("%s: %d %+v", c.name, code, rep)
 		}
@@ -208,10 +209,10 @@ func TestRoleNamesTheSwitchoverKey(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Switchover == nil || got.Switchover.Signed != 1 || got.Switchover.KeyID != switchoverKeyID(switchoverKey(testPairKey)) {
+	if got.Switchover == nil || got.Switchover.Signed != 1 || got.Switchover.KeyID != signedreq.KeyID(signedreq.DeriveKey(testPairKey)) {
 		t.Fatalf("switchover %+v", got.Switchover)
 	}
-	if strings.Contains(rec.Body.String(), hex.EncodeToString(f.sw.key)) {
+	if strings.Contains(rec.Body.String(), hex.EncodeToString(f.sw.ver.Key)) {
 		t.Fatal("the role leaks the switchover key")
 	}
 	// Without the signed call the role says nothing of it, and a POST is refused.
@@ -222,7 +223,7 @@ func TestRoleNamesTheSwitchoverKey(t *testing.T) {
 		t.Fatal(rec.Body.String())
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, signed(f.sw.key, f.now, newNonce(t), toA))
+	h.ServeHTTP(rec, signed(f.sw.ver.Key, f.now, newNonce(t), toA))
 	if rec.Code != http.StatusNotFound {
 		t.Fatal(rec.Code)
 	}
@@ -238,8 +239,8 @@ func TestSwitchoverKeyCommand(t *testing.T) {
 	if code := execute(context.Background(), []string{"switchover-key", "-key", p}, nil, &out, &errb); code != 0 {
 		t.Fatalf("exit %d: %s", code, errb.String())
 	}
-	k := switchoverKey(testPairKey)
-	if !strings.Contains(out.String(), "Switchover Key: "+hex.EncodeToString(k)) || !strings.Contains(out.String(), "Key ID: "+switchoverKeyID(k)) {
+	k := signedreq.DeriveKey(testPairKey)
+	if !strings.Contains(out.String(), "Switchover Key: "+hex.EncodeToString(k)) || !strings.Contains(out.String(), "Key ID: "+signedreq.KeyID(k)) {
 		t.Fatal(out.String())
 	}
 	if strings.Contains(out.String(), hex.EncodeToString(testPairKey)) {

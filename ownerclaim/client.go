@@ -94,6 +94,8 @@ type Client struct {
 	HTTP    *http.Client
 	Claimer *Claimer
 	Now     func() time.Time
+	// timeout is a preseed client's HTTP timeout (NewPreseedClient).
+	timeout time.Duration
 }
 
 // NewClient parses the code and makes a client pinned to its fingerprint.
@@ -162,11 +164,32 @@ type Result struct {
 func (c *Client) Claim(ctx context.Context, core CoreInfo, owner Owner) (*Result, error) {
 	h := c.Claimer.Hello(core, c.now())
 	var hr HelloReply
+	var seen string
+	if c.Claimer.preseed {
+		// Whatever HTTP client was set, a preseed claim captures the
+		// certificate itself.
+		orig := c.HTTP
+		c.HTTP = captureClient(c.timeout, &seen)
+		defer func() { c.HTTP = orig }()
+	}
 	if err := c.post(ctx, c.Claimer.spec.PathHello, h, &hr); err != nil {
 		return nil, err
 	}
 	if err := c.Claimer.CheckHelloReply(h, hr); err != nil {
 		return nil, fmt.Errorf("the %s node's answer to the hello: %w", c.Claimer.spec.Name, err)
+	}
+	if c.Claimer.preseed {
+		// A preseed claim: the certificate of the connection must be the
+		// one the authenticated reply names, and the claim goes over a
+		// connection pinned to it.
+		if seen == "" || seen != c.Claimer.NodeFingerprint() {
+			return nil, c.Claimer.spec.FingerprintError()
+		}
+		hc, err := c.Claimer.spec.PinnedClient(seen, c.timeout)
+		if err != nil {
+			return nil, err
+		}
+		c.HTTP = hc
 	}
 	cl, err := c.Claimer.Claim(h, hr, owner, c.now())
 	if err != nil {
@@ -179,6 +202,10 @@ func (c *Client) Claim(ctx context.Context, core CoreInfo, owner Owner) (*Result
 	tok, err := c.Claimer.OpenClaimReply(cl, cr)
 	if err != nil {
 		return nil, fmt.Errorf("the %s node's answer to the claim: %w", c.Claimer.spec.Name, err)
+	}
+	if c.Claimer.preseed {
+		// The pin the claim learnt, whatever the node put in its own info.
+		cr.Node.Fingerprint = c.Claimer.NodeFingerprint()
 	}
 	return &Result{Token: tok, TokenPrefix: cr.TokenPrefix, Account: cr.Account, Node: cr.Node}, nil
 }

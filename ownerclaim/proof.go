@@ -74,6 +74,8 @@ var Errs = []*Error{ErrNoCode, ErrExpired, ErrBurnt, ErrUsed, ErrBadProof, ErrRe
 type keys struct {
 	secret, salt, hello []byte
 	fp, product         string
+	// preseed: secret is the verifier (preseed.go), not a code's secret.
+	preseed bool
 }
 
 func deriveKeys(secret []byte, fingerprint, product string) (keys, error) {
@@ -272,6 +274,10 @@ type Claimer struct {
 	spec Spec
 	code Code
 	k    keys
+	// preseed: the claimer knows the secret only (preseed.go); the node's
+	// certificate fingerprint comes, authenticated, in the hello reply.
+	preseed bool
+	bound   bool
 }
 
 // NewClaimer parses a code of this product and derives its keys. A code
@@ -314,11 +320,23 @@ func (c *Claimer) CheckHelloReply(h Hello, r HelloReply) error {
 	if !checkMAC(c.k.hello, "hello-reply", r, got) {
 		return ErrBadProof
 	}
+	if c.preseed {
+		// The reply's MAC is keyed by the verifier, so the node's
+		// fingerprint inside it is the node's own: bind the session to it.
+		k, err := c.k.bindFingerprint(r.Node.Fingerprint)
+		if err != nil {
+			return ErrBadProof
+		}
+		c.k, c.bound = k, true
+	}
 	return nil
 }
 
 // Claim makes the claim for a checked hello reply.
 func (c *Claimer) Claim(h Hello, r HelloReply, owner Owner, now time.Time) (Claim, error) {
+	if c.preseed && !c.bound {
+		return Claim{}, errors.New("a preseed claim needs its hello reply checked first (CheckHelloReply)")
+	}
 	ck, _, err := c.k.session(h.Nonce, r.ServerNonce)
 	if err != nil {
 		return Claim{}, err
@@ -385,6 +403,12 @@ type Offer struct {
 	// Seen are the message nonces received (replay), kept until they are
 	// older than the clock skew allows.
 	Seen map[string]time.Time `json:"seen,omitempty"`
+	// Verifier is a preseed offer's one-use verifier (see preseed.go): the
+	// node keeps it the way it keeps Secret, encrypted, and never shows it.
+	// A preseed offer has no Secret and no code.
+	Verifier []byte `json:"-"`
+	// Preseed is who preseeded the offer and from where it may be claimed.
+	Preseed *PreseedInfo `json:"preseed,omitempty"`
 }
 
 // NewOffer opens an offer of this product for the node at addr whose
@@ -435,6 +459,9 @@ func (o *Offer) sp() Spec {
 
 // Code is the offer's pasteable code.
 func (o *Offer) Code() string {
+	if o.Preseeded() {
+		return ""
+	}
 	ap, _ := netip.ParseAddrPort(o.Address)
 	return o.sp().Encode(Code{Address: ap, Fingerprint: o.Fingerprint, Secret: o.Secret})
 }
@@ -483,7 +510,12 @@ func (o *Offer) State(now time.Time) string {
 	return StateWaiting
 }
 
-func (o *Offer) keys() (keys, error) { return deriveKeys(o.Secret, o.Fingerprint, o.Product) }
+func (o *Offer) keys() (keys, error) {
+	if o.Preseeded() {
+		return derivePreseedKeys(o.Verifier, o.Product, o.Fingerprint)
+	}
+	return deriveKeys(o.Secret, o.Fingerprint, o.Product)
+}
 
 // fresh checks a message's time and nonce, and records the nonce.
 func (o *Offer) fresh(nonce string, at, now time.Time) error {
@@ -550,6 +582,11 @@ func (o *Offer) AcceptHello(h Hello, self NodeInfo, now time.Time) (HelloReply, 
 		o.ServerNonces = map[string]Pending{}
 	}
 	o.ServerNonces[sn] = Pending{HelloNonce: h.Nonce, Core: h.Core, At: now.UTC()}
+	if o.Preseeded() {
+		// The reply tells the claimer which certificate it reached, inside
+		// the MAC: that is how a preseed claim learns its pin.
+		self.Fingerprint = o.Fingerprint
+	}
 	r := HelloReply{V: Version, Product: o.Product, Nonce: h.Nonce, ServerNonce: sn, Time: now.UTC(), Node: self}
 	r.MAC = mac(k.hello, "hello-reply", r)
 	return r, nil

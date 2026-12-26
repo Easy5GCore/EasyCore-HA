@@ -51,6 +51,8 @@ The diagrams are generated and checked in
 | `hostjob` | The generic root job runner: one job envelope and state machine for every transport (root agent socket, path unit, in-process), a closed registry of typed job kinds (no generic exec, no shell strings), confirm and revert through transient systemd timers that outlive a crashed API, a boot guard, detached units for jobs that restart the API (upgrade, reboot), and reconcile. File system, systemd and clock are interfaces; `hostjob/hostjobtest` has in-memory fakes. Standard library only. |
 | `release` | The shared half of the release-push upgrade: the signed manifest (`release.json`, ed25519 `release.sig`), the keyring, size-capped streaming of an upload, verified unpacking into `<root>/<version>/` (trust and every path and sha256 checked before anything appears), and the installed/previous bookkeeping for rollback. Installs nothing and needs no root. |
 | `oscfg` | One contract for OS settings on every node: host name and `/etc/hosts`, resolvers, time zone and chrony sources, the management NIC (systemd-networkd) with its confirm window, the OS update policy and the reboot/shutdown rules for a pair. Pure validators and renderers returning the files to write; golden-tested. |
+| `signedreq` | The HMAC signing of the ePDG pair's signed switchover (`POST /ha/switchover` on the role port), extracted from `cmd/easycore-ha`: key derivation from the pair key, request and reply MACs, nonce cache, `Verifier` (the node) and `Signer` (the caller). The wire is frozen and pinned by golden vectors. Standard library only. |
+| `standbyauth` | The owner-token gate of an HA standby node, extracted from EasyDNS's Leave the pair: bearer token only, checked against the read-only replica without recording its use, owner account and caller addresses enforced, failed attempts limited, every decision handed to an audit callback, nothing written. Generic: a product adapts `Verifier` and `OwnerSource`. Standard library only. |
 | `cmd/easycore-ha` | The ePDG pair's daemon and command line (`run`, `status`, `switchover`, `maintenance`, `release`, `promote`, `init`, `switchover-key`, `check`), and the public role on TCP 7846 with its one signed call, the packet core's remote switchover. Packaging: [packaging/epdg](packaging/epdg/README.md); `make epdg-dist` builds the tarball. |
 
 What stays in each product: the code that implements `ha.Network` (addresses, FRR, units, the guard rules), the pairing
@@ -65,6 +67,17 @@ commands and the API and UI. See [docs/integration.md](docs/integration.md).
 unconfirmed change reverts even if the API dies or the host reboots (`GuardBoot` is the boot-time check). A kind with
 `Detach` runs in its own transient unit and survives the restart it causes. `RunCLI` implements the ctl subcommands
 (`run`, `revert`, `confirm`, `process`, `guard`, `reconcile`). See the package documentation.
+
+### Owner claim at birth (preseed)
+
+A node EasyManager is about to create has no certificate and nobody to read a code to. In preseed mode the manager makes
+the secret itself and puts only a verifier of it (`Spec.NewPreseed`, 2 h expiry, caller addresses, manager name) into
+the node's cloud-init seed at `/etc/<product>/owner-preseed.json`. On first start the node calls `Spec.TakePreseed`: it
+makes an `Offer` bound to the certificate it just made, and shreds the file and cloud-init's copies. The manager claims
+with `Spec.NewPreseedClient(secret, url, timeout)`; the node's hello reply names its certificate fingerprint inside a
+MAC keyed by the verifier, so the pin is authenticated without being known in advance and is returned in
+`Result.Node.Fingerprint`. The node's API checks `Offer.CallerAllowed` before it answers a claim. The ordinary owner
+codes and their claim wire are unchanged and pinned by golden tests.
 
 ## Guides
 
