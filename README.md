@@ -48,10 +48,21 @@ The diagrams are generated and checked in
 | `filedata` | `ha.Data` for a product without a database: the active node serves its files on the pair link, `Follow` is one `filesync` pass. |
 | `epdg` | `ha.Network` for an ePDG host (VectorCore ePDG and AAA in Docker): floating addresses, routes, cost, units, the egress guard and the kill by cgroup, driven by one YAML file. |
 | `ownerclaim` | The owner-claim protocol: an app takes ownership of a node with one pasteable code (pinned HTTPS, HKDF keys, MACed hello and claim, sealed owner token). One implementation, parametrised by a `Spec` (product, code prefix, display name, claim endpoints); built-in specs `EasyDNS`, `EasyOpen5GS` and `EasyIMS`. Standard library only. `Spec.NewOffer` is the node's side, `Spec.NewClaimer` and `Spec.NewClient` the claiming app's. |
+| `hostjob` | The generic root job runner: one job envelope and state machine for every transport (root agent socket, path unit, in-process), a closed registry of typed job kinds (no generic exec, no shell strings), confirm and revert through transient systemd timers that outlive a crashed API, a boot guard, detached units for jobs that restart the API (upgrade, reboot), and reconcile. File system, systemd and clock are interfaces; `hostjob/hostjobtest` has in-memory fakes. Standard library only. |
 | `cmd/easycore-ha` | The ePDG pair's daemon and command line (`run`, `status`, `switchover`, `maintenance`, `release`, `promote`, `init`, `switchover-key`, `check`), and the public role on TCP 7846 with its one signed call, the packet core's remote switchover. Packaging: [packaging/epdg](packaging/epdg/README.md); `make epdg-dist` builds the tarball. |
 
 What stays in each product: the code that implements `ha.Network` (addresses, FRR, units, the guard rules), the pairing
 commands and the API and UI. See [docs/integration.md](docs/integration.md).
+
+## hostjob
+
+`hostjob` runs privileged host changes as typed jobs. A product registers the kinds it supports (`os.host`,
+`release.install`, `net.mgmt` and so on) with a validator and a runner each; anything else is refused. The API side
+(`Submitter`) validates a request and writes `<id>.req.json`; the root side (`Executor`) runs it and writes
+`<id>.state.json`. A kind with a `ConfirmSpec` arms a transient systemd timer before it changes anything, so an
+unconfirmed change reverts even if the API dies or the host reboots (`GuardBoot` is the boot-time check). A kind with
+`Detach` runs in its own transient unit and survives the restart it causes. `RunCLI` implements the ctl subcommands
+(`run`, `revert`, `confirm`, `process`, `guard`, `reconcile`). See the package documentation.
 
 ## Guides
 
