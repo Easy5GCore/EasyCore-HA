@@ -68,7 +68,7 @@ unconfirmed change reverts even if the API dies or the host reboots (`GuardBoot`
 `Detach` runs in its own transient unit and survives the restart it causes. `RunCLI` implements the ctl subcommands
 (`run`, `revert`, `confirm`, `process`, `guard`, `reconcile`). See the package documentation.
 
-### Owner claim at birth (preseed)
+## Owner claim at birth (preseed)
 
 A node EasyManager is about to create has no certificate and nobody to read a code to. In preseed mode the manager makes
 the secret itself and puts only a verifier of it (`Spec.NewPreseed`, 2 h expiry, caller addresses, manager name) into
