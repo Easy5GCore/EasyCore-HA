@@ -48,10 +48,23 @@ The diagrams are generated and checked in
 | `filedata` | `ha.Data` for a product without a database: the active node serves its files on the pair link, `Follow` is one `filesync` pass. |
 | `epdg` | `ha.Network` for an ePDG host (VectorCore ePDG and AAA in Docker): floating addresses, routes, cost, units, the egress guard and the kill by cgroup, driven by one YAML file. |
 | `ownerclaim` | The owner-claim protocol: an app takes ownership of a node with one pasteable code (pinned HTTPS, HKDF keys, MACed hello and claim, sealed owner token). One implementation, parametrised by a `Spec` (product, code prefix, display name, claim endpoints); built-in specs `EasyDNS`, `EasyOpen5GS` and `EasyIMS`. Standard library only. `Spec.NewOffer` is the node's side, `Spec.NewClaimer` and `Spec.NewClient` the claiming app's. |
+| `signedreq` | The HMAC signing of the ePDG pair's signed switchover (`POST /ha/switchover` on the role port), extracted from `cmd/easycore-ha`: key derivation from the pair key, request and reply MACs, nonce cache, `Verifier` (the node) and `Signer` (the caller). The wire is frozen and pinned by golden vectors. Standard library only. |
+| `standbyauth` | The owner-token gate of an HA standby node, extracted from EasyDNS's Leave the pair: bearer token only, checked against the read-only replica without recording its use, owner account and caller addresses enforced, failed attempts limited, every decision handed to an audit callback, nothing written. Generic: a product adapts `Verifier` and `OwnerSource`. Standard library only. |
 | `cmd/easycore-ha` | The ePDG pair's daemon and command line (`run`, `status`, `switchover`, `maintenance`, `release`, `promote`, `init`, `switchover-key`, `check`), and the public role on TCP 7846 with its one signed call, the packet core's remote switchover. Packaging: [packaging/epdg](packaging/epdg/README.md); `make epdg-dist` builds the tarball. |
 
 What stays in each product: the code that implements `ha.Network` (addresses, FRR, units, the guard rules), the pairing
 commands and the API and UI. See [docs/integration.md](docs/integration.md).
+
+### Owner claim at birth (preseed)
+
+A node EasyManager is about to create has no certificate and nobody to read a code to. In preseed mode the manager makes
+the secret itself and puts only a verifier of it (`Spec.NewPreseed`, 2 h expiry, caller addresses, manager name) into
+the node's cloud-init seed at `/etc/<product>/owner-preseed.json`. On first start the node calls `Spec.TakePreseed`: it
+makes an `Offer` bound to the certificate it just made, and shreds the file and cloud-init's copies. The manager claims
+with `Spec.NewPreseedClient(secret, url, timeout)`; the node's hello reply names its certificate fingerprint inside a
+MAC keyed by the verifier, so the pin is authenticated without being known in advance and is returned in
+`Result.Node.Fingerprint`. The node's API checks `Offer.CallerAllowed` before it answers a claim. The ordinary owner
+codes and their claim wire are unchanged and pinned by golden tests.
 
 ## Guides
 
