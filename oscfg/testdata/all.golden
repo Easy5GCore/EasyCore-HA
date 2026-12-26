@@ -1,0 +1,56 @@
+=== /etc/hostname 0644
+ims-a
+=== /etc/hosts 0644
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+127.0.0.1 localhost
+127.0.1.1 ims-a.example.test ims-a
+192.0.2.11 ims-b.example.test ims-b
+
+# The following lines are desirable for IPv6 capable hosts
+::1 localhost ip6-localhost ip6-loopback
+ff02::1 ip6-allnodes
+ff02::2 ip6-allrouters
+=== /etc/systemd/resolved.conf.d/50-easycore.conf 0644
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+[Resolve]
+DNS=192.0.2.53 2001:db8::53
+FallbackDNS=
+Domains=example.test
+=== /etc/chrony/sources.d/50-easycore.sources 0644
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+server ntp1.example.test iburst nts prefer
+pool pool.example.test iburst maxsources 4
+server 192.0.2.123 iburst
+=== /etc/chrony/conf.d/50-easycore.conf 0644
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+allow 198.51.100.0/24
+local stratum 10
+=== /etc/systemd/network/10-easycore-mgmt.network 0644
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+[Match]
+Name=ens18
+
+[Link]
+MTUBytes=1500
+
+[Network]
+DHCP=no
+Address=192.0.2.10/24
+LinkLocalAddressing=ipv6
+IPv6AcceptRA=no
+
+[Route]
+Gateway=192.0.2.1
+=== /etc/apt/apt.conf.d/52easycore-updates 0644
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Allowed-Origins {
+	"${distro_id}:${distro_codename}-security";
+};
+=== /etc/needrestart/conf.d/50-easycore.conf 0644
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+# List services to restart; never restart them or reboot on our own.
+$nrconf{restart} = 'l';
+$nrconf{kernelhints} = -1;

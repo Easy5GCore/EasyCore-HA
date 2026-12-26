@@ -1,0 +1,13 @@
+=== /etc/apt/apt.conf.d/52easycore-updates 0644
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "0";
+Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Allowed-Origins {
+	"${distro_id}:${distro_codename}-security";
+};
+=== /etc/needrestart/conf.d/50-easycore.conf 0644
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+# List services to restart; never restart them or reboot on our own.
+$nrconf{restart} = 'l';
+$nrconf{kernelhints} = -1;

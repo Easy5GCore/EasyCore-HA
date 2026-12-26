@@ -1,0 +1,9 @@
+=== /etc/systemd/network/10-easycore-mgmt.network 0644
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+[Match]
+Name=eth0
+
+[Network]
+DHCP=ipv4
+LinkLocalAddressing=ipv6
+IPv6AcceptRA=no
