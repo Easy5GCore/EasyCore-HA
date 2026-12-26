@@ -1,0 +1,14 @@
+=== /etc/systemd/network/10-easycore-mgmt.network 0644
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+[Match]
+Name=ens18
+
+[Network]
+DHCP=no
+Address=192.0.2.10/24
+Address=2001:db8::10/64
+LinkLocalAddressing=ipv6
+IPv6AcceptRA=no
+
+[Route]
+Gateway=2001:db8::1

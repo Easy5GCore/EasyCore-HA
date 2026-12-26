@@ -1,0 +1,5 @@
+=== /etc/systemd/resolved.conf.d/50-easycore.conf 0644
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+[Resolve]
+DNS=192.0.2.53
+FallbackDNS=

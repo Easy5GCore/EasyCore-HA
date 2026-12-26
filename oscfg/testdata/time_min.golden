@@ -1,0 +1,4 @@
+=== /etc/chrony/sources.d/50-easycore.sources 0644
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+=== /etc/chrony/conf.d/50-easycore.conf 0644
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
