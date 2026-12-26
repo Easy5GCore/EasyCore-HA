@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -483,4 +484,26 @@ func TestNonTerminalForAPIReconcile(t *testing.T) {
 	if err != nil || len(nt) != 1 || nt[0].Request.ID != b {
 		t.Fatalf("%v %+v", err, nt)
 	}
+}
+
+// releasingClock lets go of a held lock the first time the executor sleeps on it.
+type releasingClock struct {
+	hostjob.Clock
+	once sync.Once
+	un   func()
+}
+
+func (c *releasingClock) Sleep(d time.Duration) { c.once.Do(c.un); c.Clock.Sleep(d) }
+
+func TestRunWaitsForTheLastJobsLock(t *testing.T) {
+	r := newRig(t)
+	un, err := r.fs.Lock(dir+"/.lock-test.echo", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := r.submit("test.echo", "hi").Request.ID
+	ex := r.executor()
+	ex.Clock = &releasingClock{Clock: r.clock, un: un}
+	_ = ex.Dispatch(bg, id)
+	mustStatus(t, r.state(id), hostjob.Succeeded)
 }

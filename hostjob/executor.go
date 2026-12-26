@@ -258,7 +258,10 @@ func (e *Executor) Run(ctx context.Context, id string) (err error) {
 	if err := e.admit(req, st, k); err != nil {
 		return nil
 	}
-	unlock, lerr := e.lock(k, 0)
+	// Wait for the lock, as Confirm and Revert do: the job before this one writes its terminal state just
+	// before it lets go of the lock (and a detached unit only when its process exits), so a caller that
+	// starts the next job the moment it reads the last one finished must not fail on that tail.
+	unlock, lerr := e.lock(k, e.lockWait())
 	if lerr != nil {
 		return e.fail(req, st, "lock class busy: "+k.class())
 	}
