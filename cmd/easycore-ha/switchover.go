@@ -34,81 +34,31 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Easy5GCore/EasyCore-HA/ha"
 	"github.com/Easy5GCore/EasyCore-HA/hanode"
+	"github.com/Easy5GCore/EasyCore-HA/signedreq"
 )
 
 const (
-	// switchoverKeyContext derives the switchover key from the pair key.
-	switchoverKeyContext = "easycore-ha epdg switchover v1"
-	// switchoverKeyIDContext names a key without giving it away (the
-	// role's switchover.key_id).
-	switchoverKeyIDContext = "easycore-ha switchover key id v1"
-	requestMACContext      = "easycore-ha switchover request v1"
-	replyMACContext        = "easycore-ha switchover reply v1"
-
-	// switchoverWindow is how far the sender's clock may be from this
-	// node's.
-	switchoverWindow = 60 * time.Second
 	// switchoverPath is the call's path on the role port.
 	switchoverPath = "/ha/switchover"
 	// switchoverBodyMax bounds the request body.
 	switchoverBodyMax = 4 << 10
-	// nonceMax bounds the nonces kept (a flood is refused, never grown).
-	nonceMax = 4096
-
-	headerTime      = "X-EasyCore-Time"
-	headerNonce     = "X-EasyCore-Nonce"
-	headerSignature = "X-EasyCore-Signature"
 )
 
-// switchoverKey derives the switchover key from the pair key.
-func switchoverKey(pairKey []byte) []byte {
-	m := hmac.New(sha256.New, pairKey)
-	m.Write([]byte(switchoverKeyContext))
-	return m.Sum(nil)
-}
-
-// switchoverKeyID names a switchover key (16 hex characters): the core
-// compares it with the one it holds before it signs anything.
-func switchoverKeyID(key []byte) string {
-	m := hmac.New(sha256.New, key)
-	m.Write([]byte(switchoverKeyIDContext))
-	return hex.EncodeToString(m.Sum(nil))[:16]
-}
-
-func bodyDigest(b []byte) string {
-	d := sha256.Sum256(b)
-	return hex.EncodeToString(d[:])
-}
-
-// requestMAC is the signature of a request.
-func requestMAC(key []byte, method, path, ts, nonce string, body []byte) string {
-	m := hmac.New(sha256.New, key)
-	fmt.Fprintf(m, "%s\n%s\n%s\n%s\n%s\n%s", requestMACContext, method, path, ts, nonce, bodyDigest(body))
-	return "v1=" + hex.EncodeToString(m.Sum(nil))
-}
-
-// replyMAC is the signature of an answer to the request with nonce.
-func replyMAC(key []byte, nonce string, status int, body []byte) string {
-	m := hmac.New(sha256.New, key)
-	fmt.Fprintf(m, "%s\n%s\n%d\n%s", replyMACContext, nonce, status, bodyDigest(body))
-	return "v1=" + hex.EncodeToString(m.Sum(nil))
-}
+// The signing itself (key, MACs, nonces, clock window) is package signedreq,
+// shared with the callers of this call.
 
 // switchoverRequest is the body of POST /ha/switchover.
 type switchoverRequest struct {
@@ -140,37 +90,9 @@ type roleSwitchover struct {
 	KeyID  string `json:"key_id"`
 }
 
-// nonceCache remembers the nonces of recent requests.
-type nonceCache struct {
-	mu   sync.Mutex
-	seen map[string]time.Time
-}
-
-// add reports false for a nonce seen within keep (a replay) or a full cache.
-func (c *nonceCache) add(nonce string, now time.Time, keep time.Duration) (bool, string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.seen == nil {
-		c.seen = map[string]time.Time{}
-	}
-	for n, until := range c.seen {
-		if now.After(until) {
-			delete(c.seen, n)
-		}
-	}
-	if _, ok := c.seen[nonce]; ok {
-		return false, "replayed request (nonce already used)"
-	}
-	if len(c.seen) >= nonceMax {
-		return false, "too many requests; try again in a minute"
-	}
-	c.seen[nonce] = now.Add(keep)
-	return true, ""
-}
-
 // remoteSwitch serves the signed switchover.
 type remoteSwitch struct {
-	key        []byte
+	ver        *signedreq.Verifier
 	keyID      string
 	status     func() ha.Status
 	node       hanode.Node
@@ -178,19 +100,20 @@ type remoteSwitch struct {
 	audit      func(fields map[string]any)
 	now        func() time.Time
 	log        *slog.Logger
-	nonces     nonceCache
 }
 
 func newRemoteSwitch(pairKey []byte, node hanode.Node, status func() ha.Status, switchover func(ctx context.Context) (ha.SwitchoverResult, error),
 	audit func(map[string]any), log *slog.Logger) *remoteSwitch {
-	k := switchoverKey(pairKey)
+	k := signedreq.DeriveKey(pairKey)
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
 	if audit == nil {
 		audit = func(map[string]any) {}
 	}
-	return &remoteSwitch{key: k, keyID: switchoverKeyID(k), status: status, node: node, switchover: switchover, audit: audit, now: time.Now, log: log}
+	rs := &remoteSwitch{ver: &signedreq.Verifier{Key: k}, keyID: signedreq.KeyID(k), status: status, node: node, switchover: switchover, audit: audit, now: time.Now, log: log}
+	rs.ver.Now = func() time.Time { return rs.now() }
+	return rs
 }
 
 // role is the role's switchover object.
@@ -201,24 +124,16 @@ func (r *remoteSwitch) role() *roleSwitchover {
 	return &roleSwitchover{Signed: 1, KeyID: r.keyID}
 }
 
-func validNonce(n string) bool {
-	if len(n) < 32 || len(n) > 64 {
-		return false
-	}
-	_, err := hex.DecodeString(n)
-	return err == nil
-}
-
 // ServeHTTP answers POST /ha/switchover.
 func (r *remoteSwitch) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	nonce := req.Header.Get(headerNonce)
+	nonce := req.Header.Get(signedreq.HeaderNonce)
 	reply := func(status int, rep switchoverReply) {
 		st := r.status()
 		rep.Node, rep.Role = string(r.node.ID), string(st.Role)
 		b, _ := json.Marshal(rep)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set(headerSignature, replyMAC(r.key, nonce, status, b))
+		w.Header().Set(signedreq.HeaderSignature, r.ver.Reply(nonce, status, b))
 		w.WriteHeader(status)
 		_, _ = w.Write(b)
 	}
@@ -234,26 +149,12 @@ func (r *remoteSwitch) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	// The signature first: nothing of an unsigned request is believed.
-	now := r.now()
-	ts := req.Header.Get(headerTime)
-	sig := req.Header.Get(headerSignature)
-	sec, terr := strconv.ParseInt(ts, 10, 64)
-	switch {
-	case ts == "" || nonce == "" || sig == "":
-		r.refuse(reply, remote, "unsigned request")
-		return
-	case terr != nil || !validNonce(nonce):
-		r.refuse(reply, remote, "malformed time or nonce")
-		return
-	case !hmac.Equal([]byte(sig), []byte(requestMAC(r.key, req.Method, req.URL.Path, ts, nonce, body))):
-		r.refuse(reply, remote, "bad signature (wrong switchover key?)")
-		return
-	}
-	if skew := now.Sub(time.Unix(sec, 0)); skew > switchoverWindow || skew < -switchoverWindow {
-		r.refuse(reply, remote, fmt.Sprintf("the request's time is %s from this node's clock (more than %s): check both clocks", skew.Round(time.Second), switchoverWindow))
-		return
-	}
-	if ok, why := r.nonces.add(nonce, now, 2*switchoverWindow); !ok {
+	if err := r.ver.Verify(req.Method, req.URL.Path, req.Header, body); err != nil {
+		var ref *signedreq.Refusal
+		why := err.Error()
+		if errors.As(err, &ref) {
+			why = ref.Reason
+		}
 		r.refuse(reply, remote, why)
 		return
 	}
@@ -352,8 +253,8 @@ func cmdSwitchoverKey(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("pair key: %w", err)
 	}
-	k := switchoverKey(pk)
-	fmt.Fprintf(stdout, "Switchover Key: %s\nKey ID: %s\n\n", hex.EncodeToString(k), switchoverKeyID(k))
+	k := signedreq.DeriveKey(pk)
+	fmt.Fprintf(stdout, "Switchover Key: %s\nKey ID: %s\n\n", hex.EncodeToString(k), signedreq.KeyID(k))
 	fmt.Fprintln(stdout, "Both nodes derive the same key from the pair key. Give it to the packet core once (EasyOpen5GS:")
 	fmt.Fprintln(stdout, "PUT /api/v1/ha/cluster/epdg/switchover-key); it opens the signed switchover on the public role")
 	fmt.Fprintln(stdout, "port and nothing else. A new pair key makes a new switchover key.")
