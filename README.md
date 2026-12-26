@@ -4,7 +4,7 @@ The shared high-availability controller of the Easy5GCore appliances. A pair is 
 The active node holds the product's floating service addresses and runs its services. The standby holds the same
 configuration and replicated data with its services stopped.
 
-This is a Go library. A product (EasyOpen5GS, EasyIMS and the ePDG host) links it into its agent and supplies the
+This is a Go library. A product (EasyOpen5GS, EasyIMS, EasyDNS, EasyManager and the ePDG host) links it into its agent and supplies the
 parts that are specific to it: the network and service handling, and the pairing user experience. The controller, its
 rules, the database replication and the control CLI are the same everywhere.
 
@@ -18,8 +18,11 @@ go get github.com/Easy5GCore/EasyCore-HA@v0.4.0
 
 ## The EasyCore cluster
 
-EasyCore deploys as one cluster of four pairs on eight hosts: the EasyOpen5GS core, EasyIMS, the ePDG and EasyDNS. All
-four use this controller. Every EasyCore repository shows the same two diagrams.
+EasyCore deploys as one cluster of four pairs and EasyManager: the EasyOpen5GS core, EasyIMS, the ePDG and EasyDNS,
+nine hosts, ten when EasyManager is a pair too. All of them use this controller, and EasyManager claims each product
+with this module's `ownerclaim`. Every EasyCore repository shows the same two diagrams. The order to deploy the
+cluster is in EasyManager's
+[deployment workflows](https://github.com/Easy5GCore/EasyManager/blob/main/docs/guides/deployment-workflows.md).
 
 **L3 logical.** Every service is a /32 on a dummy interface, announced over OSPF, and the /32s float on the active node
 of each pair. Inside each pair, ha0 is a WireGuard link (UDP 51844; the ePDG pair uses 51852) that carries the heartbeat (UDP 7843, also sent
@@ -30,7 +33,7 @@ eBGP, loopback to loopback, to EasyIMS and EasyDNS, with four sessions each.
 
 **L3 physical.** Every host has a management NIC and a transit NIC.
 
-![HA L3 physical: eight hosts, each with a management NIC and a transit NIC](docs/images/architecture/ha-l3-physical.png)
+![HA L3 physical: nine hosts, each with a management NIC and a transit NIC](docs/images/architecture/ha-l3-physical.png)
 
 The diagrams are generated and checked in
 [EasyOpen5GS](https://github.com/Easy5GCore/EasyOpen5GS/blob/main/docs/diagrams/README.md).

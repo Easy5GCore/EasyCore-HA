@@ -100,7 +100,9 @@ turns it off (`off`). Allow TCP 7846 on the management interface from the hosts 
 ## The signed switchover
 
 The same port serves one call that changes something: `POST /ha/switchover`, so the packet core (EasyOpen5GS) can
-switch the ePDG pair from any EasyCore product's HA diagram. It needs a signature under the **switchover key**, which
+switch the ePDG pair from any EasyCore product's HA diagram. An EasyManager that owns the active ePDG node does not use
+it: it asks that node's management API (`easycore-epdg-api`, from the EasyCore-ePDG deploy kit), which runs
+`easycore-ha switchover` locally. It needs a signature under the **switchover key**, which
 each node derives from the pair key (`HMAC-SHA256(pair key, "easycore-ha epdg switchover v1")`): the pair needs
 nothing new, and the key opens this call only (the heartbeat and the file sync use keys of their own; the pair key
 cannot be recovered from it). The role then carries `"switchover": {"signed": 1, "key_id": "<16 hex>"}`, the key's
@@ -131,6 +133,12 @@ is a line in `/var/lib/epdg/ha/audit.log` (`command: remote-switchover`, the tar
 core reports, the caller's address and the result); refused signatures are logged, not audited.
 
 ## Pairing two nodes
+
+In an EasyCore cluster the EasyCore-ePDG deploy kit does all of this:
+[`deploy/pair.sh`](https://github.com/Easy5GCore/EasyCore-ePDG/blob/main/deploy/README.md#ha-pair) (`keys`,
+`controller`, `render`, `init`) makes the pair key and the WireGuard keys, builds and installs `easycore-ha` at its
+pinned tag, renders ha0 and `epdg.yaml`, and runs `easycore-ha init`. The manual steps below are what it does, for a
+host built without the kit.
 
 The pair link `ha0` (WireGuard, MTU low enough for the transit path) is the deployer's. On each node:
 
