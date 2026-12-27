@@ -398,6 +398,16 @@ func TestCompareAndInstallable(t *testing.T) {
 			}
 		}
 	}
+	// git describe builds come after their tag, by commit count, whatever the count's width.
+	builds := []string{"v0.1.0", "v0.1.0-9-g1234abc", "v0.1.0-99-gabcdef0", "v0.1.0-100-g0fedcba-dirty", "v0.1.0-325-gc949518", "v0.2.0-rc.1", "v0.2.0", "v0.2.0-1-g1111111"}
+	for i := 1; i < len(builds); i++ {
+		if Compare(builds[i-1], builds[i]) != -1 || Compare(builds[i], builds[i-1]) != 1 {
+			t.Errorf("want %s < %s", builds[i-1], builds[i])
+		}
+		if err := ValidVersion(builds[i]); err != nil {
+			t.Error(err)
+		}
+	}
 	if Compare("1.0.0+a", "1.0.0+b") != 0 {
 		t.Error("build metadata")
 	}

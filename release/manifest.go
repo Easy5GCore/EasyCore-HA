@@ -67,9 +67,10 @@ type File struct {
 }
 
 var (
-	productRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,40}$`)
-	versionRe = regexp.MustCompile(`^v?[0-9]+(\.[0-9]+){0,3}(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
-	shaRe     = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	productRe  = regexp.MustCompile(`^[a-z][a-z0-9-]{0,40}$`)
+	describeRe = regexp.MustCompile(`^([0-9]+)-g[0-9a-f]{4,40}(-dirty)?$`)
+	versionRe  = regexp.MustCompile(`^v?[0-9]+(\.[0-9]+){0,3}(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
+	shaRe      = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 // ParseManifest decodes and validates release.json. Unknown fields are
@@ -188,7 +189,7 @@ func CleanPath(p string) (string, error) {
 func Compare(a, b string) int {
 	an, ap := splitVersion(a)
 	bn, bp := splitVersion(b)
-	for i := 0; i < 4; i++ {
+	for i := 0; i < len(an) || i < len(bn); i++ {
 		var x, y int
 		if i < len(an) {
 			x = an[i]
@@ -225,6 +226,15 @@ func splitVersion(v string) (nums []int, pre string) {
 	for _, s := range strings.Split(v, ".") {
 		n, _ := strconv.Atoi(s)
 		nums = append(nums, n)
+	}
+	// A git describe build (v1.2.3-7-gabc1234, maybe -dirty) is 7 commits AFTER v1.2.3, not a
+	// pre-release of it: order it as 1.2.3.7, so every build of main sorts after the last.
+	if m := describeRe.FindStringSubmatch(pre); m != nil {
+		for len(nums) < 3 {
+			nums = append(nums, 0)
+		}
+		n, _ := strconv.Atoi(m[1])
+		nums, pre = append(nums, n), ""
 	}
 	return nums, pre
 }
