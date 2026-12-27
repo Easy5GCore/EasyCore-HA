@@ -47,6 +47,10 @@ type job struct {
 	xLost      atomic.Bool
 	// Kill and release: the role after it.
 	final Role
+	// Release: the services are stopped, the guard is on, the addresses are
+	// off and the databases are demoted; the heartbeat says so (Released,
+	// the final role) while the rest of the release still runs.
+	held atomic.Bool
 	// Follow: the active peer's term at the start.
 	peerTerm uint64
 	caught   bool
@@ -430,11 +434,43 @@ func (c *Controller) startReleaseLocked(reason string, final Role) {
 	c.setRoleLocked(RoleDemoting, reason)
 	j := &job{kind: "release", reason: reason, final: final, deadline: c.clock.Now().Add(c.cfg.Timers.Release)}
 	c.launchLocked(j, c.cfg.Timers.Release+c.cfg.Timers.Kill, func(ctx context.Context, j *job) error {
+		if sr, ok := c.act.Network.(StagedReleaser); ok {
+			// Released goes out when the guard is on and the addresses are
+			// off, before the standby frr.conf is applied (a reload of
+			// about a second): the peer promotes that much earlier.
+			return sr.ReleaseStaged(ctx, func(ctx context.Context) error { return c.releaseHeld(ctx, j) })
+		}
 		if err := c.act.Network.Release(ctx); err != nil {
 			return err
 		}
 		return c.act.Data.Demote(ctx)
 	})
+}
+
+// releaseHeld is the staged release's early signal: it demotes the databases
+// and, if this release is still the running action, marks the node released
+// so the next heartbeat carries Released and the final role. A failure of
+// the rest of the release turns into a kill (finishActionLocked), which
+// clears the flag again; this node never re-takes an address either way.
+func (c *Controller) releaseHeld(ctx context.Context, j *job) error {
+	if err := c.act.Data.Demote(ctx); err != nil {
+		return err
+	}
+	if err := Permit(ctx); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.action != j || ctx.Err() != nil {
+		return ctx.Err()
+	}
+	j.held.Store(true)
+	c.released, c.dataClean = true, true
+	c.st.ReleasedAt = c.st.Term
+	c.saveLocked()
+	c.log.Warn("released: this node holds nothing (the standby routing config follows)", "reason", j.reason)
+	c.kickSend()
+	return nil
 }
 
 // startKillLocked gives the service up in kill mode. deadline zero: a new

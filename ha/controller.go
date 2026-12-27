@@ -665,9 +665,13 @@ func (c *Controller) heartbeat() Heartbeat {
 	defer c.mu.Unlock()
 	now := c.clock.Now()
 	wd := c.wd
+	role := c.role
+	if j := c.action; j != nil && j.kind == "release" && j.held.Load() {
+		role = j.final // released and holding nothing; only the standby routing config is still being applied
+	}
 	return Heartbeat{
 		Node: c.cfg.Node.ID, Boot: c.cfg.BootID, Seq: c.cfg.Seq(),
-		Role: c.role, Term: c.st.Term, DataTerm: c.st.DataTerm, ServedTerm: c.st.ServedTerm,
+		Role: role, Term: c.st.Term, DataTerm: c.st.DataTerm, ServedTerm: c.st.ServedTerm,
 		Attached: c.attachedNow, Eligible: c.eligible, CaughtUp: c.data.caughtUp,
 		Health: c.hd.h, Position: c.data.pos, Released: c.released, LostHold: c.lostHoldLocked(),
 		HealthDemoted: !c.st.HealthDemotion.IsZero() && now.Sub(c.st.HealthDemotion) < c.cfg.Timers.FlapHold,

@@ -140,6 +140,19 @@ type Network interface {
 	Kill(ctx context.Context) error
 }
 
+// StagedReleaser is an optional Network extension that lets the controller
+// tell the peer about a planned release as early as it is true. ReleaseStaged
+// does what Release does, but calls held(ctx) once, after the services are
+// stopped, the guard is on and the floating addresses are off, and before the
+// slow rest (the standby frr.conf and its reload). A held error aborts the
+// release (the controller kills instead); held does nothing after an
+// abandoned release. The peer promotes on seeing Released, so everything
+// after held must only ever make this node hold less (never re-take an
+// address).
+type StagedReleaser interface {
+	ReleaseStaged(ctx context.Context, held func(ctx context.Context) error) error
+}
+
 // Data moves the databases between the primary and replica roles.
 type Data interface {
 	// Promote makes this node's databases primary. forced: the peer is not
