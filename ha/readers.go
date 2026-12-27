@@ -38,6 +38,9 @@ type healthReading struct {
 	probeErr  error
 	chrony    bool
 	chronyOK  bool
+	// invalidAt: the managed files changed at this time (InvalidateHealth);
+	// no reading that started before it counts.
+	invalidAt time.Time
 }
 
 type dataReading struct {
@@ -52,7 +55,7 @@ func (c *Controller) routingLoop(ctx context.Context) {
 }
 
 func (c *Controller) healthLoop(ctx context.Context) {
-	c.loopEvery(ctx, c.cfg.Timers.HealthRead, c.readHealth)
+	c.loopEveryKick(ctx, c.cfg.Timers.HealthRead, c.healthKick, c.readHealth)
 }
 
 func (c *Controller) dataLoop(ctx context.Context) {
@@ -60,6 +63,11 @@ func (c *Controller) dataLoop(ctx context.Context) {
 }
 
 func (c *Controller) loopEvery(ctx context.Context, d time.Duration, f func(context.Context)) {
+	c.loopEveryKick(ctx, d, nil, f)
+}
+
+// loopEveryKick is loopEvery that also reads at once when kick is signalled.
+func (c *Controller) loopEveryKick(ctx context.Context, d time.Duration, kick <-chan struct{}, f func(context.Context)) {
 	t := time.NewTicker(d)
 	defer t.Stop()
 	for {
@@ -68,8 +76,27 @@ func (c *Controller) loopEvery(ctx context.Context, d time.Duration, f func(cont
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-kick:
 		}
 	}
+}
+
+// InvalidateHealth says the files the services run from changed on this node
+// (the file sync wrote them). The health reading taken before that no longer
+// describes the node (for example it lists no missing image although the new
+// compose files now name one), so the node is not eligible until a reading
+// that started after this call completes, and that reading is taken now. The
+// next heartbeat carries the new state at once. Safe to call from any
+// goroutine, before or while the controller runs.
+func (c *Controller) InvalidateHealth() {
+	c.mu.Lock()
+	c.hd.invalidAt = c.clock.Now()
+	c.mu.Unlock()
+	select {
+	case c.healthKick <- struct{}{}:
+	default:
+	}
+	c.kickSend()
 }
 
 // readRouting takes one routing reading and assesses it.
@@ -179,6 +206,9 @@ func (c *Controller) routingKnownLocked(now time.Time) bool {
 }
 
 func (c *Controller) healthKnownLocked(now time.Time) bool {
+	if !c.hd.invalidAt.IsZero() && !c.hd.from.After(c.hd.invalidAt) {
+		return false
+	}
 	return c.hd.ok && c.hd.err == nil && now.Sub(c.hd.at) <= c.cfg.Timers.HealthStale
 }
 

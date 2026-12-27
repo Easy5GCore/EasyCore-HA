@@ -37,13 +37,15 @@ type Controller struct {
 	paths [numPaths]*hbPath
 	isB   bool
 
-	kick   chan struct{}
-	reqs   chan request
-	ops    operatorState
-	saveCh chan struct{}
-	saveMu sync.Mutex
-	fatal  chan error
-	jobsWG sync.WaitGroup
+	kick chan struct{}
+	// healthKick asks the health loop for a reading now (InvalidateHealth).
+	healthKick chan struct{}
+	reqs       chan request
+	ops        operatorState
+	saveCh     chan struct{}
+	saveMu     sync.Mutex
+	fatal      chan error
+	jobsWG     sync.WaitGroup
 
 	mu sync.Mutex
 	// async: Run started the saver (saves leave the loop).
@@ -166,21 +168,22 @@ func New(cfg Config) (*Controller, error) {
 		return nil, fmt.Errorf("state: %w", err)
 	}
 	c := &Controller{
-		cfg:       cfg,
-		log:       cfg.Log.With("component", "ha", "node", string(cfg.Node.ID)),
-		act:       cfg.Actions,
-		clock:     cfg.Clock,
-		isB:       cfg.Node.ID == hanode.B,
-		kick:      make(chan struct{}, 1),
-		reqs:      make(chan request),
-		saveCh:    make(chan struct{}, 1),
-		fatal:     make(chan error, 1),
-		st:        st,
-		role:      RoleStandby,
-		dataClean: true,
-		bg:        map[string]*job{},
-		alerts:    map[string]*alertState{},
-		logged:    map[string]string{},
+		cfg:        cfg,
+		log:        cfg.Log.With("component", "ha", "node", string(cfg.Node.ID)),
+		act:        cfg.Actions,
+		clock:      cfg.Clock,
+		isB:        cfg.Node.ID == hanode.B,
+		kick:       make(chan struct{}, 1),
+		healthKick: make(chan struct{}, 1),
+		reqs:       make(chan request),
+		saveCh:     make(chan struct{}, 1),
+		fatal:      make(chan error, 1),
+		st:         st,
+		role:       RoleStandby,
+		dataClean:  true,
+		bg:         map[string]*job{},
+		alerts:     map[string]*alertState{},
+		logged:     map[string]string{},
 	}
 	c.start = c.clock.Now()
 	c.lastTick = c.start

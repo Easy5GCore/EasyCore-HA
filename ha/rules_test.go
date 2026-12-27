@@ -1261,3 +1261,66 @@ func TestStartupBrokenStillFaults(t *testing.T) {
 	r.run(r.c.grace()+time.Second, nil)
 	r.wantRole(RoleFault)
 }
+
+// After the managed files change (InvalidateHealth) the reading taken before
+// says nothing: the standby is not eligible until a reading that started after
+// the change completes, and that reading then decides (a missing image).
+func TestInvalidateHealthNeedsFreshReading(t *testing.T) {
+	r := standbyBehind(t)
+	r.net.set(func(n *fakeNetwork) {
+		n.health = Health{OK: true, MissingImages: []string{"epdg:new"}}
+	})
+	r.clk.Advance(100 * time.Millisecond)
+	r.c.InvalidateHealth()
+	r.c.readRouting(context.Background())
+	r.c.step()
+	if st := r.c.Status(); st.Eligible || st.NotEligible != "the health reading is unknown" {
+		t.Fatalf("eligible %t: %q", st.Eligible, st.NotEligible)
+	}
+	// A reading that started at the same instant as the change does not count.
+	r.c.readHealth(context.Background())
+	r.c.step()
+	if st := r.c.Status(); st.Eligible {
+		t.Fatal("eligible on a reading that did not start after the change")
+	}
+	r.clk.Advance(100 * time.Millisecond)
+	r.c.readRouting(context.Background())
+	r.c.readHealth(context.Background())
+	r.c.step()
+	if st := r.c.Status(); st.Eligible || st.NotEligible != "Image Missing: epdg:new" {
+		t.Fatalf("eligible %t: %q", st.Eligible, st.NotEligible)
+	}
+	// The image arrives; the next fresh reading makes it eligible again.
+	r.net.set(func(n *fakeNetwork) { n.health = Health{OK: true} })
+	r.clk.Advance(100 * time.Millisecond)
+	r.c.readRouting(context.Background())
+	r.c.readHealth(context.Background())
+	r.c.step()
+	if st := r.c.Status(); !st.Eligible {
+		t.Fatalf("not eligible: %q", st.NotEligible)
+	}
+}
+
+// InvalidateHealth makes the health loop read at once (the ticker is long).
+func TestInvalidateHealthKicksReading(t *testing.T) {
+	c := &Controller{healthKick: make(chan struct{}, 1), kick: make(chan struct{}, 1), clock: systemClock{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reads := make(chan struct{}, 4)
+	go c.loopEveryKick(ctx, time.Hour, c.healthKick, func(context.Context) { reads <- struct{}{} })
+	select {
+	case <-reads: // the first reading
+	case <-time.After(2 * time.Second):
+		t.Fatal("no first reading")
+	}
+	c.InvalidateHealth()
+	c.InvalidateHealth() // coalesced, never blocks
+	select {
+	case <-reads:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no reading after InvalidateHealth")
+	}
+	if len(c.kick) != 1 {
+		t.Fatal("no heartbeat kick")
+	}
+}

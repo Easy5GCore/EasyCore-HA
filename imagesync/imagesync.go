@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -337,6 +338,16 @@ type Client struct {
 	Audit   func(map[string]any)
 }
 
+// ErrPeerUnavailable marks a fetch the peer could not serve now: it is not the
+// active node (503) or does not accept the connection. It says nothing about
+// the image, so the loop retries it on the next tick instead of backing off.
+var ErrPeerUnavailable = errors.New("the peer cannot serve images now")
+
+// peerUnavailable reports whether err means the peer is not (yet) serving.
+func peerUnavailable(err error) bool {
+	return errors.Is(err, ErrPeerUnavailable) || errors.Is(err, syscall.ECONNREFUSED)
+}
+
 // Fetch copies ref from the peer and verifies the loaded image ID.
 func (c *Client) Fetch(ctx context.Context, ref string) (err error) {
 	to := c.Timeout
@@ -375,7 +386,13 @@ func (c *Client) Fetch(ctx context.Context, ref string) (err error) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return fmt.Errorf("the active node answered %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		msg := fmt.Errorf("the active node answered %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+		if resp.StatusCode == http.StatusServiceUnavailable {
+			// The peer answers, but is not the active node (yet): not a
+			// failure of this image.
+			return fmt.Errorf("%w: %v", ErrPeerUnavailable, msg)
+		}
+		return msg
 	}
 	id = resp.Header.Get(IDHeader)
 	if !strings.HasPrefix(id, "sha256:") || len(id) < 16 {
@@ -425,8 +442,17 @@ func urlEscape(s string) string {
 }
 
 // Loop copies the missing images on a standby (marker absent), retrying a
-// failed image at most every retry.
+// failed image at most every retry. It is LoopKick without a kick.
 func Loop(ctx context.Context, c *Client, active func() bool, every, retry time.Duration, log *slog.Logger) {
+	LoopKick(ctx, c, active, every, retry, nil, log)
+}
+
+// LoopKick is Loop that also runs a pass at once when kick is signalled (the
+// managed files changed, so the images they name may have changed): the kept
+// reading of the missing images is dropped first. A fetch that fails because
+// the peer is not active yet, or does not accept the connection, does not earn
+// the retry back-off: it is tried again on the next tick.
+func LoopKick(ctx context.Context, c *Client, active func() bool, every, retry time.Duration, kick <-chan struct{}, log *slog.Logger) {
 	failed := map[string]time.Time{}
 	t := time.NewTicker(every)
 	defer t.Stop()
@@ -439,8 +465,12 @@ func Loop(ctx context.Context, c *Client, active func() bool, every, retry time.
 				}
 				log.Info("image sync: copying a missing image from the active node", "image", ref)
 				if ferr := c.Fetch(ctx, ref); ferr != nil {
-					failed[ref] = time.Now()
-					log.Warn("image sync failed", "image", ref, "err", ferr)
+					if peerUnavailable(ferr) {
+						log.Info("image sync: the peer is not serving yet, trying again at the next pass", "image", ref, "err", ferr)
+					} else {
+						failed[ref] = time.Now()
+						log.Warn("image sync failed", "image", ref, "err", ferr)
+					}
 				} else {
 					delete(failed, ref)
 					log.Info("image sync: image loaded and verified", "image", ref)
@@ -451,6 +481,8 @@ func Loop(ctx context.Context, c *Client, active func() bool, every, retry time.
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-kick:
+			c.Check.Forget()
 		}
 	}
 }

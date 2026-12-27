@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/Easy5GCore/EasyCore-HA/epdg"
@@ -72,14 +73,39 @@ func cmdRun(ctx context.Context, args []string, stderr io.Writer) error {
 	// The files the standby copies (served while this node is active,
 	// fetched while it is not, never while it is becoming active), and the
 	// network part that pauses them around an activation.
-	data, err := filedata.New(filedata.Config{Node: node, Key: key, Paths: cfg.Sync.Paths, Trees: cfg.Sync.Trees, Log: log})
+	// When a pass writes files (the env and compose files name the images the
+	// services need), the health reading taken before no longer describes this
+	// node, and a newly named image must be fetched at once: the hook drops
+	// the kept image reading, invalidates the health reading and kicks the
+	// image loop. The controller does not exist yet: the hook reads it through
+	// a variable set after ha.New, and does the rest without it until then.
+	var (
+		ctlMu sync.Mutex
+		ctl   *ha.Controller
+	)
+	imgKick := make(chan struct{}, 1)
+	imgCheck := &imagesync.Checker{Run: imagesync.ExecRunner{}, Log: log}
+	onFilesChanged := func(context.Context, []string) error {
+		imgCheck.Forget()
+		ctlMu.Lock()
+		c := ctl
+		ctlMu.Unlock()
+		if c != nil {
+			c.InvalidateHealth()
+		}
+		select {
+		case imgKick <- struct{}{}:
+		default:
+		}
+		return nil
+	}
+	data, err := filedata.New(filedata.Config{Node: node, Key: key, Paths: cfg.Sync.Paths, Trees: cfg.Sync.Trees, Log: log, OnChange: onFilesChanged})
 	if err != nil {
 		return err
 	}
 	go data.Serve(ctx)
 	// The container images the services need: a standby without one is not
 	// eligible, and copies it from the active node over the pair link.
-	imgCheck := &imagesync.Checker{Run: imagesync.ExecRunner{}, Log: log}
 	network := epdg.New(node, cfg, epdg.WithLogger(log), epdg.WithPauser(data), epdg.WithImages(imgCheck))
 	actions, err := ha.NewActions(network, data)
 	if err != nil {
@@ -90,18 +116,21 @@ func cmdRun(ctx context.Context, args []string, stderr io.Writer) error {
 		hc.RestartCounterDir = filepath.Dir(cfg.RestartCounter)
 		hc.RestartCounterFiles = map[string]string{"epdg": cfg.RestartCounter}
 	}
-	ctl, err := ha.New(hc)
+	c, err := ha.New(hc)
 	if err != nil {
 		return err
 	}
+	ctlMu.Lock()
+	ctl = c
+	ctlMu.Unlock()
 	// The public role, and on it the signed switchover the packet core
 	// sends (its key derived from the pair key; switchover.go).
 	imgActive := func() bool { _, err := os.Stat(hanode.ActiveMarker); return err == nil }
 	imgToken := imagesync.Token(key)
 	go imagesync.Serve(ctx, imagesync.Addr(node.Link.String(), imagesync.DefaultPort),
 		&imagesync.Server{Token: imgToken, Check: imgCheck, Active: imgActive, Log: log, Audit: ctl.RecordAudit}, log)
-	go imagesync.Loop(ctx, &imagesync.Client{Base: "http://" + imagesync.Addr(node.Peer.Link.String(), imagesync.DefaultPort),
-		Token: imgToken, Check: imgCheck, Log: log, Audit: ctl.RecordAudit}, imgActive, 30*time.Second, 5*time.Minute, log)
+	go imagesync.LoopKick(ctx, &imagesync.Client{Base: "http://" + imagesync.Addr(node.Peer.Link.String(), imagesync.DefaultPort),
+		Token: imgToken, Check: imgCheck, Log: log, Audit: ctl.RecordAudit}, imgActive, 30*time.Second, 5*time.Minute, imgKick, log)
 	sw := newRemoteSwitch(key, node, ctl.Status, ctl.Switchover, ctl.RecordAudit, log)
 	go serveRole(ctx, roleListen(&cfg, node), roleHandler(ctl.Status, node, cfg.Floating.Addresses, sw), log)
 	log.Info("starting the HA controller", "version", version, "node", string(node.ID), "peer", string(node.Peer.ID))

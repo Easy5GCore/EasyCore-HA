@@ -5,17 +5,21 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 // fakeDocker stands in for docker: a set of local images (ref -> ID).
 type fakeDocker struct {
+	mu       sync.Mutex // the loop tests run the checker in a goroutine
 	images   map[string]string
 	required string // output of compose config --images
 	// profile, when set, is the --profile the services sit behind:
@@ -30,6 +34,8 @@ type fakeDocker struct {
 }
 
 func (f *fakeDocker) Run(_ context.Context, name string, args ...string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.runs++
 	if name != "docker" {
 		return "", errors.New("unexpected " + name)
@@ -66,6 +72,8 @@ func (f *fakeDocker) Save(_ context.Context, ref string, w io.Writer) error {
 
 func (f *fakeDocker) Load(_ context.Context, r io.Reader) error {
 	b, err := io.ReadAll(r)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.loaded = b
 	for k, v := range f.loadAs {
 		f.images[k] = v
@@ -218,5 +226,95 @@ func TestRequiredPassesProfiles(t *testing.T) {
 	os.WriteFile(envf, []byte("EPDG_PROJECT=epdg\nEPDG_COMPOSE=/opt/epdg/compose.yml\n"), 0o600)
 	if imgs, err := c.Required(context.Background()); err == nil {
 		t.Fatalf("no profile: Required = %v, want an error (compose listed nothing)", imgs)
+	}
+}
+
+// loopRig: a client whose peer answers 503 until it is made active.
+func loopRig(t *testing.T) (*Client, *fakeDocker, *atomic.Bool) {
+	t.Helper()
+	var act atomic.Bool
+	srvD := &fakeDocker{images: map[string]string{ref: "sha256:abcdefabcdefabcdef"}, required: ref + "\n", stream: []byte("TARDATA")}
+	srv := httptest.NewServer(&Server{Token: Token([]byte("k1")), Check: &Checker{EnvFile: envFile(t), Run: srvD}, Active: act.Load})
+	t.Cleanup(srv.Close)
+	cliD := &fakeDocker{images: map[string]string{}, required: ref + "\n", loadAs: map[string]string{ref: "sha256:abcdefabcdefabcdef"}}
+	return &Client{Base: srv.URL, Token: Token([]byte("k1")), Check: &Checker{EnvFile: envFile(t), Run: cliD}}, cliD, &act
+}
+
+func loadedLen(d *fakeDocker) int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.loaded)
+}
+
+func runLoop(t *testing.T, cli *Client, every, retry time.Duration, kick <-chan struct{}) (stop func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		LoopKick(ctx, cli, func() bool { return false }, every, retry, kick, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	return func() { cancel(); <-done }
+}
+
+func TestFetchPeerNotActiveIsUnavailable(t *testing.T) {
+	cli, _, _ := loopRig(t)
+	if err := cli.Fetch(context.Background(), ref); !errors.Is(err, ErrPeerUnavailable) {
+		t.Fatalf("err %v", err)
+	}
+	// Other refusals are real failures.
+	cli.Token = "wrong"
+	if err := cli.Fetch(context.Background(), ref); err == nil || peerUnavailable(err) {
+		t.Fatalf("err %v", err)
+	}
+	// A refused connection is unavailable too.
+	cli.Base = "http://127.0.0.1:1"
+	if err := cli.Fetch(context.Background(), ref); !peerUnavailable(err) {
+		t.Fatalf("err %v", err)
+	}
+}
+
+// A peer that is not active yet earns no back-off: the next tick fetches
+// the image once it is (the retry is an hour here).
+func TestLoopNoBackoffWhilePeerNotActive(t *testing.T) {
+	cli, cliD, act := loopRig(t)
+	stop := runLoop(t, cli, 20*time.Millisecond, time.Hour, nil)
+	time.Sleep(150 * time.Millisecond) // several 503s
+	act.Store(true)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+		if loadedLen(cliD) > 0 {
+			break
+		}
+	}
+	stop()
+	if string(cliD.loaded) != "TARDATA" {
+		t.Fatalf("not fetched after the peer became active: %q", cliD.loaded)
+	}
+}
+
+// A kick runs a pass at once, though the tick is an hour and the kept
+// reading of the missing images is still fresh.
+func TestLoopKickFetchesAtOnce(t *testing.T) {
+	cli, cliD, act := loopRig(t)
+	act.Store(true)
+	// The first pass sees nothing missing (compose names no image yet).
+	cliD.required = "\n"
+	cli.Check.Now = time.Now
+	kick := make(chan struct{}, 1)
+	stop := runLoop(t, cli, time.Hour, time.Hour, kick)
+	time.Sleep(100 * time.Millisecond)
+	cliD.mu.Lock()
+	cliD.required = ref + "\n" // the file sync wrote the new env/compose
+	cliD.mu.Unlock()
+	kick <- struct{}{}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && loadedLen(cliD) == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	stop()
+	if string(cliD.loaded) != "TARDATA" {
+		t.Fatalf("not fetched after the kick: %q", cliD.loaded)
 	}
 }
