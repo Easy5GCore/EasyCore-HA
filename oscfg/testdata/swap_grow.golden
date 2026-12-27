@@ -1,0 +1,26 @@
+--
+fallocate -l 2048M /swapfile
+chmod 600 /swapfile
+mkswap /swapfile
+swapon /swapfile
+--
+swapoff /swapfile
+rm -f /swapfile
+fallocate -l 4096M /swapfile
+chmod 600 /swapfile
+mkswap /swapfile
+swapon /swapfile
+--
+swapoff /swapfile
+rm -f /swapfile
+--
+--
+growpart /dev/sda 1
+resize2fs /dev/sda1
+--
+growpart /dev/vda 2
+xfs_growfs /
+--
+UUID=x / ext4 defaults 0 1
+UUID=x / ext4 defaults 0 1
+/swapfile none swap sw 0 0

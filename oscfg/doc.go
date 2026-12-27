@@ -1,7 +1,9 @@
 // Package oscfg is the one contract for the operating-system settings every
 // Easy5GCore node offers through its API: host name, resolvers, time (time zone
-// and chrony sources), the management NIC (systemd-networkd) and the reboot
-// policy.
+// and chrony sources), the management NIC (systemd-networkd), the reboot
+// policy, the nftables firewall, the operator sysctl file, the swap file and
+// storage growth plans, SSH access (sshd drop-in, users, authorized keys) and
+// syslog shipping.
 //
 // Everything here is a pure function. A product's agent, EasyManager's helper
 // or the ePDG's root API calls Validate, then Render, and writes the returned

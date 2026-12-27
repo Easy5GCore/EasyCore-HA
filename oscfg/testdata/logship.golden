@@ -1,0 +1,7 @@
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+# central
+*.* @@log.example.net:6514
+# siem
+*.* @198.51.100.9:514
+# v6
+*.* @[2001:db8::9]:514

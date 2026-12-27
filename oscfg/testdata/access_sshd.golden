@@ -1,0 +1,6 @@
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+PasswordAuthentication no
+PermitRootLogin no
+PubkeyAuthentication yes
+KbdInteractiveAuthentication no
+Port 22

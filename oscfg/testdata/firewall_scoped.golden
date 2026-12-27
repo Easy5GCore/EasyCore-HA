@@ -1,0 +1,37 @@
+=== /etc/easycore/firewall.nft
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+# Mode: scoped. One table (easycore_fw); nothing else on the host is touched.
+table inet easycore_fw
+delete table inet easycore_fw
+table inet easycore_fw {
+	chain input {
+		type filter hook input priority 0; policy drop;
+		iif lo accept
+		ct state established,related accept
+		ct state invalid drop
+		meta l4proto ipv6-icmp accept
+		ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded } accept
+		ip protocol 89 accept comment "ospf"
+		ip saddr { 192.0.2.0/24 } tcp dport { 22 } accept comment "ssh"
+		ip6 saddr { 2001:db8::/32 } tcp dport { 22 } accept comment "ssh"
+		ip saddr { 192.0.2.0/24 } tcp dport { 8443 } accept comment "web"
+		ip6 saddr { 2001:db8::/32 } tcp dport { 8443 } accept comment "web"
+		meta l4proto { icmp, ipv6-icmp } accept
+	}
+}
+=== /etc/systemd/system/easycore-firewall.service
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+[Unit]
+Description=EasyCore firewall (nftables table easycore_fw)
+After=network-pre.target
+Before=network.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/easycore/firewall.nft
+ExecStop=-/usr/sbin/nft delete table inet easycore_fw
+
+[Install]
+WantedBy=multi-user.target

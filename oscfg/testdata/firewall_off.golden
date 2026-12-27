@@ -1,0 +1,21 @@
+=== /etc/easycore/firewall.nft
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+# Mode: off. One table (easycore_fw); nothing else on the host is touched.
+table inet easycore_fw
+delete table inet easycore_fw
+=== /etc/systemd/system/easycore-firewall.service
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+[Unit]
+Description=EasyCore firewall (nftables table easycore_fw)
+After=network-pre.target
+Before=network.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/easycore/firewall.nft
+ExecStop=-/usr/sbin/nft delete table inet easycore_fw
+
+[Install]
+WantedBy=multi-user.target
