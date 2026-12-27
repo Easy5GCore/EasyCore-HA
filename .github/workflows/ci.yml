@@ -22,3 +22,7 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test ./...
+      - name: No build output committed
+        run: |
+          bad=$(git ls-files -z | xargs -0 -r file --mime-type | awk -F': ' '$2 ~ /x-(executable|pie-executable|sharedlib|object|mach-binary|dosexec)/ {print $1}')
+          if [ -n "$bad" ]; then echo "built binaries are committed (build them, do not commit them):"; echo "$bad"; exit 1; fi
