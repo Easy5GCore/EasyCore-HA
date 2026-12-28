@@ -175,7 +175,8 @@ func (m *Manager) track(v *view) {
 		if bt.lastHolder != "" {
 			bt.moves = append(bt.moves, now)
 			bt.moves = slices.DeleteFunc(bt.moves, func(t time.Time) bool { return now.Sub(t) > flapWindow })
-			bt.lastMove = &MoveRecord{At: now.UTC(), From: bt.lastHolder, To: h, Reason: m.moveReason(i, h, now)}
+			why := m.moveReason(i, h, now)
+			bt.lastMove = &MoveRecord{At: now.UTC(), From: bt.lastHolder, To: h, Reason: moveRecordReason(why), Detail: why}
 			bt.holderSince = now
 			if len(bt.moves) > flapMoves && bt.pinnedUntil.IsZero() {
 				bt.pinnedUntil = now.Add(flapPin)

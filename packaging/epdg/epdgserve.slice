@@ -1,0 +1,8 @@
+[Unit]
+Description=ePDG serving daemon (dual-active: the container that serves the SWu buckets lives here)
+Documentation=https://github.com/Easy5GCore/EasyCore-HA
+
+# compose.aa.yml puts the serving ePDG under this slice (cgroup_parent), apart
+# from epdgha.slice: the control role's kill (cgroup.kill of epdgha.slice)
+# must never reach the daemon that serves the buckets on both nodes.
+[Slice]

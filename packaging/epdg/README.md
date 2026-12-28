@@ -1,6 +1,7 @@
 # ePDG pair packaging
 
-An active/standby pair of ePDG hosts: a VectorCore ePDG and its AAA, both in Docker, on two VMs. One node is active:
+An active/standby pair of ePDG hosts (or, with `mode: dual-active`, a pair where both serve: see
+[Dual-active (buckets)](#dual-active-buckets)): a VectorCore ePDG and its AAA, both in Docker, on two VMs. One node is active:
 it holds the floating service addresses, the route that needs one of them as its source, and runs the two containers.
 The other holds none of it. `easycore-ha` is the controller on each node (package `ha` of this module, with `epdg` as
 its network part and `filedata` as its data part). All addresses below are documentation addresses.
@@ -17,6 +18,10 @@ its network part and `filedata` as its data part). All addresses below are docum
 | `easycore-epdg.env.example` | `EPDG_PROJECT`, `EPDG_COMPOSE`, `EPDG_COMPOSE_HA`, read by the two services. | `/etc/default/easycore-epdg` |
 | `compose.ha.yml` | The compose override: `restart: "no"`, `cgroup_parent: epdgha.slice`, and the state directory mounted read-write for the restart counter. | next to your `compose.yml` |
 | `epdg.yaml.example` | The controller's configuration (the same on both nodes). | `/etc/epdg/ha/epdg.yaml` |
+| `epdg.aa.yaml.example` | The same in dual-active (below). | `/etc/epdg/ha/epdg.yaml` |
+| `epdg-serve.service` | Dual-active only: the serving ePDG on both nodes. `ConditionPathExists=/run/epdg/ha/serving`, not part of the active target, no `[Install]`: only the bucket manager starts and stops it. | `/etc/systemd/system/` |
+| `epdgserve.slice` | Dual-active only: the serving container's cgroup, apart from `epdgha.slice` (the control role's kill never reaches it). | `/etc/systemd/system/` |
+| `compose.aa.yml` | Dual-active only: the override in place of `compose.ha.yml` (`aaa` in `epdgha.slice`, `epdg` in `epdgserve.slice` with `depends_on: !reset []`). | next to your `compose.yml` |
 
 Enable `easycore-ha.service` and nothing else. The controller starts the target and then each configured unit by
 name, in order, so `systemctl enable epdg-aaa.service epdg-main.service` (their `[Install]` is
@@ -179,6 +184,132 @@ easycore-ha switchover-key
 
 Without a pair (no `node.yaml`) `easycore-ha run` logs that it is a single node and exits 0.
 
+## Dual-active (buckets)
+
+With `mode: dual-active` (see `epdg.aa.yaml.example`) both nodes serve phones. The AAA stays active/standby: it is
+the **control role**, run by the controller exactly as above, with only the AAA's floating address and no status URL,
+xfrm cleanup or route. The SWu addresses are **buckets**: `/32`s that each node can hold. The node that holds a bucket
+has its address on a dummy link of its own (`swu<i>`, a drop-in like the floating one), announces it as an OSPF stub
+whose cost carries a term, and its ePDG answers on it. Bucket 0 is the address the phones are given; the ePDG sends new
+tunnels on to the others (`linked_addresses`). The bucket manager runs inside `easycore-ha run` on both nodes and is
+the only thing that touches `epdg-serve.service`, its marker `/run/epdg/ha/serving`, the bucket links, the bucket guard
+table and the bucket costs.
+
+### How it works
+
+- **The OSPF database is the authority.** Every second the manager reads it (`ha.Assess` per bucket) and decides per
+  bucket: adopt, hold or release. A bucket's holder is the router whose LSA carries its stub. The peer channel (UDP
+  `peer_port`, 7847, on the pair link; HMAC-SHA256 with a key derived from the pair key, a replay guard per boot and a
+  60 s clock window) only speeds things up: each node sends its state every second, Released signals and forwarded
+  commands. A lost or blocked channel never makes a node take a bucket the database says the peer holds.
+- **Serving first.** A node starts `epdg-serve` (marker, then `systemctl start`) and serves only when its status URL
+  answers with a growing uptime, every `serving.listen` socket is bound and the XDP and tcx programs are attached. It
+  takes buckets only while it serves, is attached to the area, is not drained and not restarting, and after 8 s of
+  that.
+- **Adoption.** A bucket is adopted only after it has had no holder in this node's own database for 3 s (longer than an
+  LSA takes to reach it plus a tick), and only if the peer's fresh state does not list it, when one of these holds:
+  the peer said it Released it (at once); it is this node's preferred bucket; the peer has not been routed for 3 s
+  (and this node has been up for the dead interval); the peer has said for a grace time that it does not take buckets;
+  or the channel has been silent for the dead interval and the bucket has had no holder for 6 s. The new holder writes
+  a new term first (`/var/lib/epdg/ha/buckets.json`), then the cost (`ip ospf cost` of `swu<i>` = 60000 - term, through
+  `vtysh` and into `frr.conf` under the one writer lock of the module, never a reload), then the address, then lets the
+  address out of the guard and tells the ePDG to accept on it.
+- **Release.** Guard on (an nftables table, `inet easycore_epdg_buckets`: packets from a bucket this node does not hold
+  are dropped on every interface but `lo`), address off, cost 65535, Released to the peer, the ePDG told to accept
+  again (for the next time).
+- **A move** (hand-back, operator, drain, restart, rebalance) is run by the holder in one go: read the ePDG's
+  per-address view; take the closure of linked buckets (a phone with tunnels on two buckets moves both, or neither);
+  refuse when a bucket has a call and the move is not forced; `accept=false`; read again; release the tunnels of each
+  bucket at once through the ePDG (`skip_calls` always sent, a deadline of `move_window` - 0.5 s, history reason
+  `move`, or `restart` for a drained restart); stop if a call was kept; then the release above. The peer adopts on the
+  Released signal; the mover waits up to 15 s for the peer's stub, then records the move. The phones that were on
+  the bucket attach again to its new holder.
+- **Hand-back.** After a failover, a node that holds its peer's preferred buckets hands them back once the peer has
+  taken buckets for `hold_down`: one bucket at a time, 10 s apart, only when it is call-free (`call_free`: no SIP
+  signalling for `quiet` and media below `rtp_bps`; a bucket with a call is retried in 30 s). Pinned buckets and
+  buckets an operator moved stay put. `auto_handback: false` turns the automatic hand-back off: the buckets stay where
+  they are until `easycore-ha bucket handback`.
+- **Limits.** At most `max_moves_per_10m` counted moves in the pair in 10 minutes (hand-backs, operator moves,
+  rebalance and the hand-backs a reload starts; not forced moves, drains, or the hand-backs after a drained restart or
+  an undrain). A bucket that changed holder more than 3 times in 10 minutes is pinned to its holder for 30 minutes.
+- **Drained restart** (`easycore-ha serve restart`, and on its own when a file in `serving.reads` arrives by the file
+  sync): the node's buckets move to the peer call-free (calls are waited for up to `drain_wait`), `epdg-serve` restarts,
+  and once it serves again the peer hands its preferred buckets back. It is refused while the peer does not take
+  buckets (unless `-force`, or the node holds nothing); with both nodes due, node a goes first, never both at once.
+- **The control role is separate.** A switchover, release, kill or promotion of the AAA never touches a bucket, the
+  serving unit or the bucket costs; stopping or restarting `easycore-ha` changes nothing either (the node keeps serving
+  what it holds, and the manager picks it up again from the host at start). Only a host shutdown has the manager
+  signal its buckets Released first, so the peer adopts them as soon as FRR withdraws the stubs.
+
+### Invariants
+
+- No bucket is ever announced by both nodes beyond the moment of a conflict: a node that sees both stubs drops its own
+  if its cost is the higher (an older term), node b on a tie. Only that bucket moves.
+- A node sends nothing from a bucket address it does not hold (the guard), and a guard that is wrong is rewritten
+  (read back every 10 s).
+- A node that does not serve holds nothing: serving down for 10 s releases every bucket (signalled, so the peer
+  adopts at once) and the unit is restarted with a 30 s backoff.
+- The term only grows: each adoption takes the highest term the node knows (its own, the database's, the peer's) plus
+  one, written to disk before the stub.
+- A move with calls is refused unless forced, and a forced move is never counted against the limit.
+
+### Failure cases
+
+| What happens | What the pair does |
+| --- | --- |
+| A node dies (power, kernel) | Its stubs stay in the database until the dead interval; then the survivor adopts every bucket (the peer is not routed for 3 s). Its `bucket_adopt` events say `failover` and `from` the dead node. |
+| A node returns | It serves, takes buckets after 8 s, gets its preferred buckets back after `hold_down`, one at a time, call-free. |
+| A host shuts down | Released signals, then FRR flushes its LSA: the survivor adopts at once, no dead interval. |
+| The serving ePDG fails on one node | After 10 s the node releases its buckets (signalled) and restarts the unit; the peer takes them. |
+| The peer channel is blocked or lossy | Nothing moves while both nodes are routed: the database decides. Hand-backs wait for a fresh peer state. |
+| Both nodes announce a bucket (a stale node, a split) | The higher cost (older term) withdraws it; the other buckets are untouched. |
+| The two nodes disagree on a bucket's preferred node | No node adopts it as preferred and none hands it back; an alert says so. |
+| The OSPF database cannot be read | Nothing is adopted or released; the buckets show `unknown`. |
+| A bucket keeps moving | Pinned to its holder for 30 minutes (`pinned` event). |
+
+### Settings and reload
+
+`weights`, the `preferred` node of each bucket, `auto_handback`, `hold_down`, `max_moves_per_10m` and `call_free` can
+change without a restart: edit `/etc/epdg/ha/epdg.yaml` and run `easycore-ha buckets reload` **on both nodes** (each
+node applies its own file; until both have, a changed preferred node is nobody's). A changed preferred node starts the
+call-free hand-backs, within `max_moves_per_10m`. A change of the addresses, links, routes, serving, guard table, ports,
+timers or mode is refused with the reason (restart the controller for those, the buckets moved off first). The weights
+are the target split of the sessions that the status compares with; the kit computes the preferred nodes from them.
+
+### Commands
+
+```
+easycore-ha buckets [-json]                                 the buckets, who holds them and why, the balance, alerts
+easycore-ha buckets events [-after SEQ] [-limit N] [-json]  the event feed
+easycore-ha buckets reload [-json]                          apply the settings above
+easycore-ha bucket move -addr A -to a|b [-force] [-json]    move one bucket (and the ones linked to it)
+easycore-ha bucket drain -node a|b [-force] [-json]         move every bucket off a node; it takes none until undrained
+easycore-ha bucket undrain -node a|b [-json]
+easycore-ha bucket handback [-json]                         hand the preferred buckets back now (call-free)
+easycore-ha bucket rebalance [-json]                        the same, named rebalance in the feed
+easycore-ha serve restart -node a|b|both [-force] [-json]   drained restart of the serving ePDG
+```
+
+Either node takes every command and forwards it to the node it belongs to; the commands talk to the manager over
+`/run/epdg/ha/buckets.sock` (root only). A command answers `{"accepted", "reason", "moved", "skipped_calls"}` and exits
+1 when refused. On an active-standby node `buckets -json` answers `{"mode":"active-standby"}` and exits 0. The public
+role (`/ha/role`) carries `mode` and, in dual-active, `buckets` (address, holder, preferred node).
+
+The event feed is a ring of the last 10000 events in memory, per run of the manager: `boot_id` changes when the
+controller restarts, and a reader then starts again from 0. `next` is the sequence to pass as `-after` next time.
+Types: `bucket_adopt` (`reason` failover with `from`, a move's reason with `from`, or start), `bucket_release`,
+`bucket_move` (`from`, `to`, `reason` handback, operator, drain, failover, restart or rebalance, `released` and
+`skipped_calls` on the first bucket of a move, `duration_ms`), `conflict`, `pinned` and `weight_change`. The mover
+records a move once the new holder announces the bucket; a failover is recorded by the node that adopted.
+
+### Installing
+
+Both nodes: `epdg-serve.service` and `epdgserve.slice` in `/etc/systemd/system/` (never enabled), `compose.aa.yml` as
+`EPDG_COMPOSE_HA`, `epdg-main.service` disabled, one dummy link and networkd file per bucket (`swu<i>`,
+`10-swu<i>.network`, no address, passive in OSPF). In the ePDG's own configuration S2b and SWm use the node's own
+addresses, not a floating one (the AAA must accept SWm from both nodes). The bucket routes carry no source: each reply
+leaves from the bucket the phone came to (the EasyCore-ePDG kit also adds policy rules `From=<bucket>/32` for them).
+
 ## Testing a pair
 
 1. `easycore-ha check` on both nodes; `easycore-ha status` shows one node `Active` and the other `Standby`, and
@@ -189,6 +320,12 @@ Without a pair (no `node.yaml`) `easycore-ha run` logs that it is a single node 
    times; a phone attaches again on its own.
 4. A node must never serve from both: while the old active is paused, check that its `epdg_ha_guard` table counts
    drops (`nft list table inet epdg_ha_guard`) and that no floating address answers from it.
+5. Dual-active: `easycore-ha buckets` on both nodes shows the same holders, each bucket on its preferred node, and the
+   peer channel fresh; `easycore-ha bucket move -addr <bucket> -to <other node>` moves it (and its phones), and
+   `easycore-ha bucket handback` brings it back; stopping one node moves its buckets to the other after the dead
+   interval, and they come back `hold_down` after it returns. `easycore-ha buckets events -json` records each step.
 
 The module's tests run without root: `go test ./...` (a fake host and a fake filesystem root stand in for systemctl,
-ip, nft, vtysh, bpftool, cgroups and /proc).
+ip, nft, vtysh, bpftool, cgroups and /proc). The bucket manager's tests run two managers against a simulated OSPF area
+(propagation delay, dead interval), a fake ePDG per node with phones that attach again, and a lossy or blocked peer
+channel, and check every 100 ms that no bucket is announced by both nodes.

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -277,12 +278,33 @@ func (m *Manager) noteReleased(i int, now time.Time, reason string) {
 	m.t.b[i].releasedAt = now
 }
 
-// MoveRecord is a bucket's last change of holder.
+// MoveRecord is a bucket's last change of holder. Reason is in the event
+// feed's words (handback, operator, drain, restart, rebalance, failover,
+// conflict); Detail is the rule that moved it, in words.
 type MoveRecord struct {
 	At     time.Time `json:"at"`
 	From   string    `json:"from"`
 	To     string    `json:"to"`
 	Reason string    `json:"reason"`
+	Detail string    `json:"detail,omitempty"`
+}
+
+// moveRecordReason puts the rule that moved a bucket in the feed's words: a
+// move one node ran by its reason, any other change of holder a failover
+// (the peer was not routed, silent, not serving, or released it for a
+// fault), a dual announcement a conflict.
+func moveRecordReason(why string) string {
+	if r, ok := strings.CutPrefix(why, "released by the peer ("); ok {
+		why = strings.TrimSuffix(r, ")")
+	}
+	if slices.Contains(peerMoveReasons, why) {
+		r, _ := moveEventReason(why)
+		return r
+	}
+	if why == "conflict" {
+		return "conflict"
+	}
+	return "failover"
 }
 
 func (r MoveRecord) String() string {
