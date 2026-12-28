@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 )
 
@@ -83,10 +84,22 @@ func SetOSPFCost(conf, iface string, cost int) (out string, changed bool) {
 	return strings.Join(lines, ""), true
 }
 
+// frrMu makes the process the one writer of frr.conf and of the OSPF costs
+// it applies with vtysh: the control role's floating cost (Net.setCost) and
+// the bucket manager's bucket costs both take it around the vtysh call and
+// the file write, so neither ever writes a file the other just read.
+var frrMu sync.Mutex
+
 // persistOSPFCost writes the cost into the FRR configuration file, atomically
 // and with the file's owner and mode. FRR is not told: the same cost was
 // already applied with vtysh.
 func persistOSPFCost(path, iface string, cost int) (changed bool, err error) {
+	return persistOSPFCosts(path, map[string]int{iface: cost})
+}
+
+// persistOSPFCosts is persistOSPFCost for several interfaces at once: one
+// read, every line set (in interface order), one atomic write.
+func persistOSPFCosts(path string, costs map[string]int) (changed bool, err error) {
 	st, err := os.Stat(path)
 	if err != nil {
 		return false, err
@@ -95,7 +108,12 @@ func persistOSPFCost(path, iface string, cost int) (changed bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	out, changed := SetOSPFCost(string(b), iface, cost)
+	out := string(b)
+	for _, iface := range sortedKeys(costs) {
+		var ch bool
+		out, ch = SetOSPFCost(out, iface, costs[iface])
+		changed = changed || ch
+	}
 	if !changed {
 		return false, nil
 	}

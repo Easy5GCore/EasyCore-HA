@@ -1,0 +1,85 @@
+# /etc/epdg/ha/epdg.yaml in dual-active: the AAA stays active/standby (the
+# control role), and the ePDG serves on both nodes, each holding some of the
+# SWu addresses ("buckets"). The same file on both nodes. Documentation
+# addresses only: replace them with your own. Validate with: easycore-ha check
+mode: dual-active
+
+# The control role: the AAA's floating address, nothing else.
+floating:
+  link: svc0
+  network_file: 10-svc0.network
+  addresses: [198.51.100.31/32]
+routes: []
+ospf_interface: svc0
+frr_conf: /etc/frr/frr.conf
+units:
+  - name: epdg-aaa.service
+    listen: ["tcp 198.51.100.31:3868"]
+slice: epdgha.slice
+status_url: ""              # the AAA has none; serving has its own below
+cleanup: {xfrm_interface: "", flush_xfrm: false, route_protocol: 0}
+restart_counter: ""
+sync:
+  paths: [/etc/default/easycore-epdg, /opt/epdg/compose.yml, /opt/epdg/compose.aa.yml]
+  trees: [/opt/epdg/aaa, /opt/epdg/certs]
+wait: 60s
+
+buckets:
+  # One dummy link and networkd file per bucket (swu0 with 10-swu0.network,
+  # ...), on both nodes, WITHOUT the address: the holder's drop-in adds it.
+  link_prefix: swu
+  network_file_prefix: 10-swu
+  # Bucket 0 is the address the phones are given (the ePDG's FQDN); the
+  # others are where the ePDG redirects new tunnels to. preferred: the node
+  # that holds the bucket while both serve.
+  addresses:
+    - {address: 198.51.100.30/32, preferred: a}
+    - {address: 198.51.100.40/32, preferred: b}
+    - {address: 198.51.100.41/32, preferred: a}
+    - {address: 198.51.100.42/32, preferred: b}
+  # The serving ePDG, on both nodes: started by the bucket manager only.
+  serving:
+    unit: epdg-serve.service
+    slice: epdgserve.slice
+    # Every bucket on 500 and 4500; S2b on the node's own loopback (the
+    # node is its own GTP peer); the admin API on the host.
+    listen:
+      - "udp 198.51.100.30:500"
+      - "udp 198.51.100.30:4500"
+      - "udp 198.51.100.40:500"
+      - "udp 198.51.100.40:4500"
+      - "udp 198.51.100.41:500"
+      - "udp 198.51.100.41:4500"
+      - "udp 198.51.100.42:500"
+      - "udp 198.51.100.42:4500"
+      - "udp 203.0.113.30:2123"
+      - "udp 203.0.113.30:2152"
+      - "tcp 127.0.0.1:8080"
+    xdp: [ens19]
+    tcx: [vc-xfrm0]
+    status_url: http://127.0.0.1:8080/api/v1/status
+    admin_url: http://127.0.0.1:8080
+    # A synced file the serving ePDG reads changing restarts it drained
+    # (default: every sync path and tree; the AAA's tree is not one of them).
+    reads: [/etc/default/easycore-epdg, /opt/epdg/compose.yml, /opt/epdg/compose.aa.yml, /opt/epdg/certs]
+  # The routes to the Wi-Fi networks, without a source (each phone's answer
+  # leaves from the bucket it came to; policy rules From=<bucket> pick the
+  # table).
+  routes:
+    - {to: 203.0.113.0/24, via: 192.0.2.1, dev: ens19}
+  guard_table: easycore_epdg_buckets
+  peer_port: 7847             # UDP on the pair link (HMAC with the pair key)
+  # The split of the phones: a node's share of the buckets it prefers is the
+  # kit's work; the weights are what the status compares the sessions with.
+  weights: {a: 50, b: 50}
+  # After a failover: hand the buckets back once the node is back for
+  # hold_down, one at a time and only without a call on them.
+  auto_handback: true
+  hold_down: 10m
+  max_moves_per_10m: 6        # hand-backs and operator moves, not forced ones
+  move_window: 3s             # how long the release of one bucket may take
+  dead_interval: 40s          # the OSPF dead interval
+  call_free:
+    quiet: 30s                # no SIP signalling for this long ...
+    rtp_bps: 8000             # ... and media below this: no call
+  drain_wait: 5m              # how long a drain waits for calls to end

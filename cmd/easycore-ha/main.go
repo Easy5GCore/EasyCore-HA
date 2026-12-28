@@ -10,6 +10,9 @@
 //	easycore-ha init -node a|b ...                            write the node identity and the pair key
 //	easycore-ha switchover-key [-key FILE]                    print the key of the signed remote switchover
 //	easycore-ha check [-config FILE] [-node FILE]             validate, change nothing
+//	easycore-ha buckets [events|reload] [-json]               dual-active: the buckets (buckets.go)
+//	easycore-ha bucket move|drain|undrain|handback|rebalance  dual-active: operator commands
+//	easycore-ha serve restart -node a|b|both [-force]         dual-active: drained restart of the ePDG
 //	easycore-ha version
 package main
 
@@ -53,6 +56,9 @@ commands:
   init         write this node's identity and the pair key
   switchover-key  print the key the packet core signs a remote switchover with
   check        validate the configuration and show what it would manage
+  buckets      dual-active: the buckets, who holds them and why (-json); events, reload
+  bucket       dual-active: move -addr A -to a|b, drain -node N, undrain -node N, handback, rebalance
+  serve        dual-active: restart -node a|b|both (drained: the buckets move first)
   version      print the version
 `
 
@@ -75,6 +81,12 @@ func execute(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		err = cmdSwitchoverKey(rest, stdout, stderr)
 	case "check":
 		err = cmdCheck(rest, stdout, stderr)
+	case "buckets":
+		err = cmdBuckets(ctx, rest, stdout, stderr)
+	case "bucket":
+		err = cmdBucket(ctx, rest, stdout, stderr)
+	case "serve":
+		err = cmdServe(ctx, rest, stdout, stderr)
 	case "version", "-version", "--version":
 		fmt.Fprintf(stdout, "easycore-ha %s\n", version)
 	case "help", "-h", "-help", "--help":
@@ -86,6 +98,9 @@ func execute(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	if err != nil {
 		if err == errUsage {
 			return 2
+		}
+		if err == errRefused {
+			return 1 // the answer says why
 		}
 		fmt.Fprintln(stderr, "easycore-ha:", err)
 		return 1

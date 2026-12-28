@@ -1,0 +1,26 @@
+[Unit]
+Description=ePDG serving daemon (container; dual-active: runs on both nodes, started and stopped by the bucket manager only)
+Documentation=https://github.com/Easy5GCore/EasyCore-HA
+# The bucket manager creates this marker before it starts the unit and
+# removes it before it stops it. It lives under /run: a booted node serves
+# nothing until its manager decides to.
+ConditionPathExists=/run/epdg/ha/serving
+# No PartOf=epdg-ha-active.target: the control role (the AAA) moving from one
+# node to the other never touches the serving daemon.
+Requires=docker.service
+After=docker.service network-online.target
+
+[Service]
+# Foreground: the unit's state is the container's. EPDG_COMPOSE_HA is
+# compose.aa.yml in dual-active: the container lives in epdgserve.slice, never
+# in epdgha.slice (the control role's kill).
+Type=simple
+EnvironmentFile=/etc/default/easycore-epdg
+ExecStart=/usr/bin/docker compose -p ${EPDG_PROJECT} -f ${EPDG_COMPOSE} -f ${EPDG_COMPOSE_HA} up --no-deps epdg
+# The manager stops the unit only with no bucket held (a drained restart,
+# serving down, a host shutdown): its SIGTERM releases what is left.
+ExecStop=/usr/bin/docker compose -p ${EPDG_PROJECT} -f ${EPDG_COMPOSE} -f ${EPDG_COMPOSE_HA} stop -t 15 epdg
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+# No [Install]: never enable it. The bucket manager starts it.

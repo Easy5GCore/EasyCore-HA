@@ -1,0 +1,24 @@
+# The dual-active override of the ePDG's compose file: use it as the second
+# -f file (EPDG_COMPOSE_HA) in place of compose.ha.yml. Service names must
+# match your compose.yml: "aaa" and "epdg" here.
+#
+# - restart "no": the units own the restart policy, not Docker.
+# - aaa (the control role, active/standby) stays in epdgha.slice, which the
+#   controller kills as one (cgroup.kill); epdg (serving, on both nodes) lives
+#   in epdgserve.slice, out of that kill's reach. Needs Docker's systemd
+#   cgroup driver on cgroup v2 ("exec-opts": ["native.cgroupdriver=systemd"]).
+# - depends_on reset for epdg: the AAA runs on the control-active node only,
+#   so the serving ePDG of the other node must start without a local one (it
+#   reaches the AAA's floating address over SWm).
+# - the state directory is mounted as a DIRECTORY: the GTP-C restart counter
+#   is replaced by rename, which a single-file bind mount cannot see.
+services:
+  aaa:
+    restart: "no"
+    cgroup_parent: epdgha.slice
+  epdg:
+    restart: "no"
+    cgroup_parent: epdgserve.slice
+    depends_on: !reset []
+    volumes:
+      - /var/lib/epdg/state:/var/lib/epdg/state:rw

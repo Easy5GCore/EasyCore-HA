@@ -29,6 +29,15 @@ const DefaultConfigPath = "/etc/epdg/ha/epdg.yaml"
 
 // Config is the ePDG host's HA configuration.
 type Config struct {
+	// Mode is ModeActiveStandby (or empty, the default: exactly the
+	// behaviour from before dual-active existed) or ModeDualActive: the
+	// control role (the AAA and its address) stays active/standby under the
+	// controller, and the bucket manager serves the ePDG on both nodes
+	// (Buckets, buckets.go).
+	Mode string `yaml:"mode"`
+	// Buckets is the dual-active serving configuration. An active-standby
+	// configuration has no buckets key at all.
+	Buckets *Buckets `yaml:"buckets"`
 	// Floating are the floating /32s and the dummy link that carries them.
 	Floating Floating `yaml:"floating"`
 	// Routes need a floating source: they are added right after the
@@ -47,7 +56,8 @@ type Config struct {
 	// (compose cgroup_parent): the kill works on its cgroup.
 	Slice string `yaml:"slice"`
 	// StatusURL answers 200 with a growing "uptime_seconds" while the ePDG
-	// works.
+	// works. Dual-active may leave it empty: the control role's health is
+	// then its units active with their listeners bound.
 	StatusURL string `yaml:"status_url"`
 	// Cleanup is what a node that gives the service up removes.
 	Cleanup Cleanup `yaml:"cleanup"`
@@ -161,6 +171,9 @@ func ParseConfig(b []byte, name string) (Config, error) {
 		return Config{}, fmt.Errorf("%s: %w", name, err)
 	}
 	c.defaults()
+	if c.Buckets != nil && c.DualActive() {
+		c.Buckets.defaults(&c)
+	}
 	if err := c.Validate(); err != nil {
 		return Config{}, fmt.Errorf("%s: %w", name, err)
 	}
@@ -253,7 +266,7 @@ func (c Config) Validate() error {
 	if s := c.Slice; !strings.HasSuffix(s, ".slice") || strings.ContainsAny(s, "/ \x00") || len(s) <= len(".slice") {
 		bad("slice %q: want a systemd slice name such as epdgha.slice", s)
 	}
-	if !strings.HasPrefix(c.StatusURL, "http://") && !strings.HasPrefix(c.StatusURL, "https://") {
+	if !httpURL(c.StatusURL) && !(c.DualActive() && c.StatusURL == "") {
 		bad("status_url %q: want an http(s) URL", c.StatusURL)
 	}
 	if x := c.Cleanup.XfrmInterface; x != "" && !validIface(x) {
@@ -273,7 +286,21 @@ func (c Config) Validate() error {
 	if len(c.Sync.Paths)+len(c.Sync.Trees) == 0 {
 		bad("sync: at least one path or tree is required")
 	}
+	switch c.Mode {
+	case "", ModeActiveStandby:
+		if c.Buckets != nil {
+			bad("buckets: only a dual-active configuration has buckets (mode is %q)", c.Mode)
+		}
+	case ModeDualActive:
+		errs = append(errs, c.validateDualActive()...)
+	default:
+		bad("mode %q: want %q or %q", c.Mode, ModeActiveStandby, ModeDualActive)
+	}
 	return errors.Join(errs...)
+}
+
+func httpURL(s string) bool {
+	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
 }
 
 // FloatingSet is the floating addresses as a set.

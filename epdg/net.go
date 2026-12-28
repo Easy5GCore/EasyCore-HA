@@ -440,6 +440,8 @@ func (n *Net) unitActive(ctx context.Context, unit string) bool {
 // the same line in frr.conf (it survives an FRR restart). `systemctl reload
 // frr` and frr-reload are never used.
 func (n *Net) setCost(ctx context.Context, cost int) error {
+	frrMu.Lock()
+	defer frrMu.Unlock()
 	if err := n.step(ctx, fmt.Sprintf("set the OSPF cost of %s to %d", n.cfg.OSPFInterface, cost), func() error {
 		_, err := n.run.Run(ctx, "vtysh", "-c", "configure terminal", "-c", "interface "+n.cfg.OSPFInterface, "-c", fmt.Sprintf("ip ospf cost %d", cost))
 		return err

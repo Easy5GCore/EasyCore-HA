@@ -10,6 +10,16 @@ import (
 
 const packagingDir = "../packaging/epdg"
 
+func TestDualActiveExampleIsValid(t *testing.T) {
+	c, err := LoadConfig(filepath.Join(packagingDir, "epdg.aa.yaml.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.DualActive() || len(c.Buckets.Addresses) != 4 || c.Buckets.Serving.Unit != "epdg-serve.service" || c.Buckets.Serving.Slice != "epdgserve.slice" {
+		t.Fatalf("%+v", c.Buckets)
+	}
+}
+
 func TestExampleConfigIsValid(t *testing.T) {
 	c, err := LoadConfig(filepath.Join(packagingDir, "epdg.yaml.example"))
 	if err != nil {
@@ -75,4 +85,40 @@ func TestUnitsMatchTheProduct(t *testing.T) {
 	if s := read("compose.ha.yml"); strings.Count(s, `restart: "no"`) != 2 || strings.Count(s, "cgroup_parent: epdgha.slice") != 2 {
 		t.Error("compose override")
 	}
+	// Dual-active: the serving unit is the bucket manager's alone (its
+	// marker, never the active target's), and its container is out of the
+	// control role's kill.
+	u := read("epdg-serve.service")
+	for _, w := range []string{"ConditionPathExists=/run/epdg/ha/serving", "Type=simple", "Restart=on-failure", "EnvironmentFile=/etc/default/easycore-epdg",
+		"up --no-deps epdg", "stop -t 15 epdg", "After=docker.service network-online.target"} {
+		if !strings.Contains(u, w) {
+			t.Errorf("epdg-serve.service lacks %q", w)
+		}
+	}
+	for _, w := range []string{"PartOf=", "/run/epdg/ha/active", "[Install]", "WantedBy="} {
+		if strings.Contains(stripComments(u), w) {
+			t.Errorf("epdg-serve.service has %q", w)
+		}
+	}
+	if !strings.Contains(read("epdgserve.slice"), "[Slice]") {
+		t.Error("epdgserve.slice")
+	}
+	aa := stripComments(read("compose.aa.yml"))
+	for _, w := range []string{"aaa:\n    restart: \"no\"\n    cgroup_parent: epdgha.slice", "epdg:\n    restart: \"no\"\n    cgroup_parent: epdgserve.slice\n    depends_on: !reset []",
+		"/var/lib/epdg/state:/var/lib/epdg/state:rw"} {
+		if !strings.Contains(aa, w) {
+			t.Errorf("compose.aa.yml lacks %q:\n%s", w, aa)
+		}
+	}
+}
+
+// stripComments drops # comment lines (a unit's or a compose file's).
+func stripComments(s string) string {
+	var out []string
+	for _, l := range strings.Split(s, "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(l), "#") {
+			out = append(out, l)
+		}
+	}
+	return strings.Join(out, "\n")
 }

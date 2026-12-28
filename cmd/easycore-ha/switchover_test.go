@@ -45,7 +45,7 @@ func newSW(t *testing.T) *swFixture {
 		func(context.Context) (ha.SwitchoverResult, error) { f.calls++; return f.res, f.err },
 		func(m map[string]any) { f.audits = append(f.audits, m) }, nil)
 	f.sw.now = func() time.Time { return f.now }
-	f.h = roleHandler(func() ha.Status { return f.st }, testNode(), nil, f.sw)
+	f.h = roleHandler(func() ha.Status { return f.st }, testNode(), nil, f.sw, nil)
 	return f
 }
 
@@ -216,7 +216,7 @@ func TestRoleNamesTheSwitchoverKey(t *testing.T) {
 		t.Fatal("the role leaks the switchover key")
 	}
 	// Without the signed call the role says nothing of it, and a POST is refused.
-	h := roleHandler(func() ha.Status { return f.st }, testNode(), nil, nil)
+	h := roleHandler(func() ha.Status { return f.st }, testNode(), nil, nil, nil)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ha/role", nil))
 	if strings.Contains(rec.Body.String(), "switchover") {
