@@ -70,6 +70,45 @@ type Buckets struct {
 	// DrainWait bounds how long a drained restart waits for calls to end
 	// before it gives up (default 5m; a forced restart does not wait).
 	DrainWait time.Duration `yaml:"drain_wait"`
+	// Weights are the preferred split between the nodes, 0-100 each
+	// (default 50/50). The kit computes each bucket's preferred node from
+	// them; the manager reports them as each node's target share.
+	Weights *Weights `yaml:"weights"`
+	// AutoHandback: a returned preferred node gets its buckets back after
+	// hold_down (default true). Off, buckets stay where a failover put
+	// them until an operator hand-back (a drained restart, an undrain and
+	// a reload that changes preferred still hand back).
+	AutoHandback *bool `yaml:"auto_handback"`
+	// MaxMoves bounds the moves across the pair in any 10 minutes: hand-
+	// backs (automatic, operator, after a reload) and operator moves count;
+	// forced moves, drains, drained restarts and the hand-backs that end a
+	// drained restart or an undrain neither count nor wait (default 6).
+	MaxMoves int `yaml:"max_moves_per_10m"`
+}
+
+// Weights is the preferred split of the buckets between the nodes.
+type Weights struct {
+	A int `yaml:"a" json:"a"`
+	B int `yaml:"b" json:"b"`
+}
+
+// Of is node id's weight.
+func (w Weights) Of(id string) int {
+	if id == string(hanode.A) {
+		return w.A
+	}
+	return w.B
+}
+
+// AutoHandbackOn reports auto_handback (default true).
+func (b Buckets) AutoHandbackOn() bool { return b.AutoHandback == nil || *b.AutoHandback }
+
+// Weight is the configured split (default 50/50).
+func (b Buckets) Weight() Weights {
+	if b.Weights == nil {
+		return Weights{A: 50, B: 50}
+	}
+	return *b.Weights
 }
 
 // BucketAddress is one bucket.
@@ -173,7 +212,13 @@ func (b *Buckets) defaults(c *Config) {
 	if b.CallFree.RTPBps <= 0 {
 		b.CallFree.RTPBps = 8000
 	}
+	if b.MaxMoves == 0 {
+		b.MaxMoves = DefaultMaxMoves
+	}
 }
+
+// DefaultMaxMoves is max_moves_per_10m's default.
+const DefaultMaxMoves = 6
 
 var nftNameRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
@@ -305,6 +350,30 @@ func (c Config) validateDualActive() []error {
 	if b.MoveWindow > 30*time.Second {
 		bad("buckets.move_window %s: at most 30s", b.MoveWindow)
 	}
+	errs = append(errs, b.validateKnobs()...)
+	return errs
+}
+
+// validateKnobs checks the settings a reload may change.
+func (b Buckets) validateKnobs() []error {
+	var errs []error
+	bad := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+	if w := b.Weights; w != nil {
+		if w.A < 0 || w.A > 100 || w.B < 0 || w.B > 100 {
+			bad("buckets.weights {a: %d, b: %d}: want 0-100 each", w.A, w.B)
+		} else if w.A+w.B == 0 {
+			bad("buckets.weights: at least one node needs a weight above 0")
+		}
+	}
+	if b.HoldDown < time.Minute || b.HoldDown > 24*time.Hour {
+		bad("buckets.hold_down %s: want 1m to 24h", b.HoldDown)
+	}
+	if b.MaxMoves < 1 || b.MaxMoves > 1000 {
+		bad("buckets.max_moves_per_10m %d: want 1-1000", b.MaxMoves)
+	}
+	if b.CallFree.Quiet < time.Second || b.CallFree.Quiet > 120*time.Second {
+		bad("buckets.call_free.quiet %s: want 1s to 120s (the ePDG's quiet_sec)", b.CallFree.Quiet)
+	}
 	return errs
 }
 
@@ -327,13 +396,23 @@ func (b Buckets) NetworkFile(i int) string {
 	return b.NetworkFilePrefix + strconv.Itoa(i) + ".network"
 }
 
-// Digest names the bucket list (addresses and preferred nodes, in order):
-// both nodes must have the same one for their peer channel states to
-// mean the same buckets.
+// Digest names the bucket list (the addresses, in order): both nodes must
+// have the same one for their peer channel states to mean the same
+// buckets. The preferred nodes are not in it: a reload changes them on one
+// node, then the other (the states carry them, see Manager.prefOf).
 func (b Buckets) Digest() string {
 	h := sha256.New()
 	for _, a := range b.Addresses {
-		fmt.Fprintf(h, "%s=%s\n", a.Address, a.Preferred)
+		fmt.Fprintf(h, "%s\n", a.Address)
 	}
 	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// PrefString is the preferred node of every bucket, in order ("abab").
+func (b Buckets) PrefString() string {
+	var s strings.Builder
+	for _, a := range b.Addresses {
+		s.WriteString(a.Preferred)
+	}
+	return s.String()
 }
