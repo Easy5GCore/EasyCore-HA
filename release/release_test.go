@@ -540,3 +540,17 @@ func tempDir(t *testing.T) string {
 	})
 	return d
 }
+
+func TestStateFileWorldReadable(t *testing.T) {
+	s := &Store{Root: filepath.Join(tempDir(t), "releases")}
+	if err := s.save(State{}); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(s.statePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != 0o644 {
+		t.Fatalf("state.json mode = %o, want 644", got)
+	}
+}

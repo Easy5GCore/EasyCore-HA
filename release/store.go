@@ -125,6 +125,11 @@ func (s *Store) save(st State) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
+	// CreateTemp makes 0600; the releases dir is root-owned and the products'
+	// API servers (not root) must read state.json, so it is world-readable.
+	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
+		return err
+	}
 	return os.Rename(tmp.Name(), s.statePath())
 }
 
