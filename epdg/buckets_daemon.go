@@ -44,6 +44,10 @@ type ReleaseRequest struct {
 	RTPBps     int   `json:"rtp_bps"`
 	Parallel   int   `json:"parallel"`
 	DeadlineMs int   `json:"deadline_ms"`
+	// Reason is the cause the ePDG records in its history for the tunnels
+	// released: move (the address goes to the peer), restart (a drained
+	// restart), failover or release (its default).
+	Reason string `json:"reason,omitempty"`
 }
 
 // ReleaseResult is the ePDG's answer: SkippedCalls names the SAs left

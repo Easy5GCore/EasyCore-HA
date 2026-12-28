@@ -97,7 +97,7 @@ func (m *Manager) execMove(ctx context.Context, v *view, idx []int, force bool, 
 			return refuse("a call started on " + strings.Join(m.addrStrings(busy), ", "))
 		}
 	}
-	kept, released, skipped := m.releaseTunnels(ctx, cl, force)
+	kept, released, skipped := m.releaseTunnels(ctx, cl, force, daemonReason(reason))
 	o.released, o.skipped = released, skipped
 	if len(kept) > 0 && !force {
 		m.accept(ctx, cl, true)
@@ -133,11 +133,11 @@ func (m *Manager) daemonMap(ctx context.Context) (map[int]DaemonAddress, error) 
 // releaseTunnels has the ePDG release every tunnel on the buckets, all at
 // once, within the move window; it returns the buckets where calls were
 // left alone (or the ePDG did not answer), and the SAs released and kept.
-func (m *Manager) releaseTunnels(ctx context.Context, idx []int, force bool) (kept []int, released, skipped int) {
+func (m *Manager) releaseTunnels(ctx context.Context, idx []int, force bool, why string) (kept []int, released, skipped int) {
 	skip := !force
 	deadline := max(m.b.MoveWindow-500*time.Millisecond, time.Second)
 	req := ReleaseRequest{Cause: "reactivation", SkipCalls: &skip, QuietSec: quietSec(m.b.CallFree), RTPBps: m.b.CallFree.RTPBps,
-		Parallel: 32, DeadlineMs: int(deadline / time.Millisecond)}
+		Parallel: 32, DeadlineMs: int(deadline / time.Millisecond), Reason: why}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, i := range idx {
@@ -282,6 +282,15 @@ func (j *moveJob) step(ctx context.Context, m *Manager, v *view) bool {
 		return true
 	}
 	return true
+}
+
+// daemonReason is the history cause the ePDG records for a move's
+// tunnels: restart for a drained restart, move for every other move.
+func daemonReason(reason string) string {
+	if reason == reasonRestart {
+		return "restart"
+	}
+	return "move"
 }
 
 // moveEvents records a move in the feed, one event per bucket.

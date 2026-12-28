@@ -237,24 +237,35 @@ func (m *Manager) adopt(ctx context.Context, v *view, idx []int, why map[int]str
 // held is a failover.
 var peerMoveReasons = []string{reasonHandback, reasonOperator, reasonForce, reasonDrain, reasonRestart, reasonRebalance}
 
+// adoptEvents records an adoption: bucket_adopt with the reason the feed
+// knows it by (failover with the node it came from, the move reason of a
+// move the peer ran, or start: nobody held it), and, for a failover, a
+// bucket_move from the peer (EasyManager closes the sessions and calls the
+// dead node left at that time: a dead node records nothing).
 func (m *Manager) adoptEvents(i int, term uint64, why string, now time.Time) {
 	bt := &m.t.b[i]
-	m.emit(Event{Type: EventAdopt, Address: m.addrs[i].String(), Reason: why, Term: term, Cost: ha.FloatingCost(term)})
-	if bt.lastHolder != string(m.peerID()) {
-		return
-	}
+	e := Event{Type: EventAdopt, Address: m.addrs[i].String(), Reason: "start", Detail: why, Term: term, Cost: ha.FloatingCost(term)}
+	failover := bt.lastHolder == string(m.peerID())
 	for _, r := range peerMoveReasons {
 		if why == "released by the peer ("+r+")" {
-			return
+			e.Reason, _ = moveEventReason(r)
+			e.From, failover = string(m.peerID()), false
 		}
 	}
-	e := Event{Type: EventMove, Address: m.addrs[i].String(), From: string(m.peerID()), To: string(m.selfID()), Reason: "failover",
+	if failover {
+		e.Reason, e.From = "failover", string(m.peerID())
+	}
+	m.emit(e)
+	if !failover {
+		return
+	}
+	mv := Event{Type: EventMove, Address: m.addrs[i].String(), From: string(m.peerID()), To: string(m.selfID()), Reason: "failover",
 		Released: intPtr(0), SkippedCalls: intPtr(0)}
 	if !bt.noHolderSince.IsZero() {
 		d := now.Sub(bt.noHolderSince).Milliseconds()
-		e.DurationMs = &d
+		mv.DurationMs = &d
 	}
-	m.emit(e)
+	m.emit(mv)
 }
 
 // applyPlacement keeps the operator's placement: a bucket moved here by an

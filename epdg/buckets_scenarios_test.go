@@ -1,8 +1,11 @@
 package epdg
 
 import (
+	"context"
 	"fmt"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -89,6 +92,15 @@ func TestSimPeerDeath(t *testing.T) {
 	}
 	if len(fo) != 2 {
 		t.Fatalf("failover events %v", fo)
+	}
+	var ad []string
+	for _, e := range w.a().events(EventAdopt) {
+		if e.Reason == "failover" && e.From == "b" {
+			ad = append(ad, e.Address)
+		}
+	}
+	if !slices.Equal(ad, fo) {
+		t.Fatalf("failover adoptions %v, moves %v", ad, fo)
 	}
 }
 
@@ -531,4 +543,165 @@ func TestSimAutoHandbackOff(t *testing.T) {
 		t.Fatalf("handback: %+v", r)
 	}
 	w.until("preferred", 5*time.Second, func() bool { return w.layout() == "a b a b" })
+}
+
+// A host shutdown: the controller signals every bucket Released, FRR
+// flushes its LSA, and the survivor adopts at once (no dead interval).
+func TestSimShutdown(t *testing.T) {
+	w := newSim(t, 26)
+	w.addUEs(1)
+	w.startPair()
+	w.run(w.dead)
+	w.b().shutdown()
+	start := w.now
+	w.until("a adopts b's buckets", 10*time.Second, func() bool { return w.layout() == "a a a a" })
+	if d := w.now.Sub(start); d > 3*time.Second {
+		t.Errorf("adopted after %s", d)
+	}
+	for _, e := range w.a().events(EventAdopt) {
+		if e.Address == "198.51.100.40" && (e.Reason != "failover" || e.From != "b") {
+			t.Errorf("adopt event %+v", e)
+		}
+	}
+}
+
+// A control-role switchover while both nodes serve: the buckets do not
+// move, serving is not restarted, and frr.conf, written by the control
+// role (svc0) and the bucket manager (swu<i>) at once, keeps both.
+func TestSimControlSwitchoverWhileServing(t *testing.T) {
+	w := newSim(t, 27)
+	w.addUEs(2)
+	w.startPair()
+	w.run(10 * time.Second)
+	nets := make([]*Net, 2)
+	hosts := make([]*host, 2)
+	for i, sn := range w.n {
+		h, _ := newHostCfg(t, aaConfig(t))
+		p := h.paths
+		p.FRRConf = sn.paths.FRRConf
+		nets[i] = New(testNode(), aaConfig(t), WithRunner(h), WithPaths(p), WithAddrs(h.linkAddrs), WithAllAddrs(h.allAddrs),
+			WithSleep(h.sleep), WithHTTPGet(h.httpGet), WithSettle(2*time.Second, 400*time.Millisecond), WithClock(h.clock), WithLogger(slogDiscard()))
+		hosts[i] = h
+	}
+	starts := []int{w.a().starts, w.b().starts}
+	stops := []int{w.a().stops, w.b().stops}
+	done := make(chan error, 1)
+	go func() {
+		ctx := context.Background()
+		for k := range 3 {
+			if err := nets[0].Activate(ctx, 59990-k); err != nil {
+				done <- err
+				return
+			}
+			if err := nets[0].Release(ctx); err != nil {
+				done <- err
+				return
+			}
+			if err := nets[1].Activate(ctx, 59980-k); err != nil {
+				done <- err
+				return
+			}
+			if err := nets[1].Release(ctx); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nets[0].Activate(ctx, 59970)
+	}()
+	for finished := false; !finished; {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+			finished = true
+		default:
+			w.step()
+			if got := w.layout(); got != "a b a b" {
+				t.Fatalf("a bucket moved during the switchover: %s", got)
+			}
+		}
+	}
+	w.run(5 * time.Second)
+	for i, sn := range w.n {
+		if sn.starts != starts[i] || sn.stops != stops[i] {
+			t.Errorf("node %s: serving restarted", sn.node.ID)
+		}
+	}
+	// A move now (bucket costs change) while the control role writes too.
+	go func() { done <- nets[0].Release(context.Background()) }()
+	if r := w.cmd(w.a(), Command{Kind: "move", Addr: "198.51.100.30", To: "b"}, time.Minute); !r.Accepted {
+		t.Fatalf("move: %+v", r)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	w.run(5 * time.Second)
+	for _, sn := range w.n {
+		b, err := os.ReadFile(sn.paths.FRRConf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conf := string(b)
+		for i := range 4 {
+			want := sn.m.t.cost[i]
+			if got := confCost(conf, fmt.Sprint("swu", i)); got != want {
+				t.Errorf("node %s: frr.conf swu%d cost %d, applied %d", sn.node.ID, i, got, want)
+			}
+		}
+		if confCost(conf, "svc0") == 0 {
+			t.Errorf("node %s: the control role's svc0 cost is gone:\n%s", sn.node.ID, conf)
+		}
+	}
+	for _, h := range hosts {
+		for _, c := range h.changes {
+			if strings.Contains(c, "swu") || strings.Contains(c, "epdg-serve") {
+				t.Errorf("the control role ran %q", c)
+			}
+		}
+	}
+}
+
+// confCost is the `ip ospf cost` in iface's block of an frr.conf (0: none).
+func confCost(conf, iface string) int {
+	in := false
+	for _, l := range strings.Split(conf, "\n") {
+		f := strings.Fields(l)
+		switch {
+		case len(f) == 2 && f[0] == "interface":
+			in = f[1] == iface
+		case in && len(f) == 4 && f[0] == "ip" && f[2] == "cost":
+			n, _ := strconv.Atoi(f[3])
+			return n
+		}
+	}
+	return 0
+}
+
+// A phone with tunnels on two buckets ties them together: the hand-back of
+// one moves both when both go to the same node, and neither when one of
+// them is this node's own.
+func TestSimLinkedBuckets(t *testing.T) {
+	w := newSim(t, 28)
+	w.addUEs(1)
+	w.startPair()
+	w.b().kill()
+	w.until("a holds all", 70*time.Second, func() bool { return w.layout() == "a a a a" })
+	w.run(15 * time.Second)
+	// One phone on buckets 1 and 3 (both b's): one IMSI, two SAs.
+	w.mu.Lock()
+	w.ue(3, 0).imsi = w.ue(1, 0).imsi
+	w.mu.Unlock()
+	w.b().boot()
+	w.until("b gets 1 and 3 back", 4*time.Minute, func() bool { return w.layout() == "a b a b" })
+	w.run(3 * time.Second)
+	var mv []Event
+	for _, e := range w.a().events(EventMove) {
+		if e.Reason == "handback" {
+			mv = append(mv, e)
+		}
+	}
+	if len(mv) != 2 || !mv[0].At.Equal(mv[1].At) {
+		t.Fatalf("linked buckets did not move together: %+v", mv)
+	}
 }

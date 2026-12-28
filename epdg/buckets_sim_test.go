@@ -67,7 +67,12 @@ type simDG struct {
 	from netip.AddrPort
 }
 
-type simOutage struct{ from, to time.Time }
+// simOutage is a time the router is down; graceful: FRR stopped and
+// flushed its LSA (the upstream router drops it at once).
+type simOutage struct {
+	from, to time.Time
+	graceful bool
+}
 
 type lsaSnap struct {
 	at       time.Time
@@ -266,6 +271,27 @@ func (n *simNode) kill() {
 	}
 }
 
+// shutdown is a host shutdown: the controller is stopped while systemd
+// says stopping, then FRR stops (and flushes its LSA), then the power.
+func (n *simNode) shutdown() {
+	w := n.w
+	w.mu.Lock()
+	n.stopping = true
+	w.mu.Unlock()
+	n.m.shutdown()
+	n.running = false
+	w.deliver()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n.routerUp, n.unit = false, false
+	n.outages = append(n.outages, simOutage{from: w.now, graceful: true})
+	for _, u := range w.ues {
+		if u.on == n {
+			u.on, u.retryAt = nil, w.now.Add(time.Second)
+		}
+	}
+}
+
 func (n *simNode) aliveAt(t time.Time) bool {
 	for _, o := range n.outages {
 		if !t.Before(o.from) && (o.to.IsZero() || t.Before(o.to)) {
@@ -280,7 +306,7 @@ func (n *simNode) aliveAt(t time.Time) bool {
 func (n *simNode) adjacentAt(t time.Time) bool {
 	for _, o := range n.outages {
 		if !t.Before(o.from) && (o.to.IsZero() || t.Before(o.to)) {
-			return !o.from.IsZero() && t.Before(o.from.Add(n.w.dead))
+			return !o.from.IsZero() && !o.graceful && t.Before(o.from.Add(n.w.dead))
 		}
 	}
 	return true
@@ -641,6 +667,9 @@ func (d *simDaemon) Release(_ context.Context, a netip.Addr, r ReleaseRequest) (
 	}
 	if !d.n.local(a) {
 		d.n.badf("release of %s after its address went", a)
+	}
+	if r.Reason != "move" && r.Reason != "restart" {
+		d.n.badf("release of %s with history reason %q", a, r.Reason)
 	}
 	if r.Cause != "reactivation" || r.DeadlineMs <= 0 || r.DeadlineMs > 3000 || r.Parallel <= 0 || r.QuietSec <= 0 || r.RTPBps <= 0 {
 		d.n.badf("release of %s with %+v", a, r)

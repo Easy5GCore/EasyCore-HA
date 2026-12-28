@@ -46,9 +46,14 @@ type Event struct {
 	Released     *int   `json:"released,omitempty"`
 	SkippedCalls *int   `json:"skipped_calls,omitempty"`
 	DurationMs   *int64 `json:"duration_ms,omitempty"`
-	// bucket_adopt: Term and Cost.
-	Term uint64 `json:"term,omitempty"`
-	Cost int    `json:"cost,omitempty"`
+	// bucket_adopt: Reason (failover, with From the node it came from;
+	// the reason of a move the peer ran, with From; start: no node held
+	// it), Detail (the rule, in words), Term and Cost. bucket_release:
+	// Reason (handback, operator, drain, restart, rebalance, serving-down,
+	// conflict, fault, address lost, adopt failed).
+	Detail string `json:"detail,omitempty"`
+	Term   uint64 `json:"term,omitempty"`
+	Cost   int    `json:"cost,omitempty"`
 	// conflict: Cost (this node's), PeerCost, Action (drop or keep).
 	PeerCost int    `json:"peer_cost,omitempty"`
 	Action   string `json:"action,omitempty"`

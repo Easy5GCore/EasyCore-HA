@@ -274,12 +274,12 @@ func (m *Manager) mayAdopt(i int, v *view) (bool, string) {
 	}
 	ps := m.freshPeer(now)
 	gone := m.peerGone(now)
-	if ps != nil && slices.Contains(ps.Held, i) && !gone {
-		return false, "" // the peer has it: its stub is on the way
-	}
 	released, relWhy := false, ""
 	if ps != nil {
 		released, relWhy = ps.releasedFresh(i)
+	}
+	if ps != nil && slices.Contains(ps.Held, i) && !gone && !released {
+		return false, "" // the peer has it: its stub is on the way
 	}
 	if !released && !bt.releasedAt.IsZero() && now.Sub(bt.releasedAt) < releaseHold && !gone {
 		return false, "" // this node gave it to the peer just now
