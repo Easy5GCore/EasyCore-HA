@@ -169,7 +169,11 @@ func (n *Net) activeHealth(ctx context.Context, failWindow time.Duration) (ha.He
 			checks = append(checks, check{"tcx " + i, bpf.tcx[i]})
 		}
 	}
-	checks = append(checks, check{"status", n.statusOK(ctx)})
+	// Dual-active may have no status URL for the control role (the AAA has
+	// none): its health is then its units and their listeners.
+	if n.cfg.StatusURL != "" {
+		checks = append(checks, check{"status", n.statusOK(ctx)})
+	}
 
 	now := n.now()
 	var down, failing []string
@@ -213,6 +217,15 @@ func (n *Net) statusOK(ctx context.Context) bool {
 	if err != nil || code != http.StatusOK {
 		return false
 	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.uptime.next(body, n.now())
+}
+
+// next judges one status body against the previous reading (kept in r):
+// an uptime_seconds must be there; a reading at least 2 s after the
+// baseline must show it grown, or restarted from a smaller value.
+func (r *uptimeRead) next(body []byte, now time.Time) bool {
 	var doc any
 	if json.Unmarshal(body, &doc) != nil {
 		return false
@@ -221,14 +234,11 @@ func (n *Net) statusOK(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
-	now := n.now()
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	prev := n.uptime
+	prev := *r
 	if prev.ok && now.Sub(prev.at) < 2*time.Second {
 		return true // too soon to tell; keep the baseline
 	}
-	n.uptime = uptimeRead{at: now, v: v, ok: true}
+	*r = uptimeRead{at: now, v: v, ok: true}
 	if !prev.ok || v < prev.v {
 		return true // the first reading, or a restart
 	}

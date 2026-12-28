@@ -113,8 +113,12 @@ type host struct {
 
 func newHost(t *testing.T) (*host, *Net) {
 	t.Helper()
+	return newHostCfg(t, testConfig(t))
+}
+
+func newHostCfg(t *testing.T, cfg Config) (*host, *Net) {
+	t.Helper()
 	root := t.TempDir()
-	cfg := testConfig(t)
 	h := &host{t: t, root: root, cfg: cfg, state: map[string]string{}, addr: map[string][]netip.Prefix{}, xdp: map[string]bool{}, tcx: map[string]bool{}, out: map[string]string{}}
 	h.paths = Paths{Marker: filepath.Join(root, "run/epdg/ha/active"), DropinDir: filepath.Join(root, "run/systemd/network"),
 		Applied: filepath.Join(root, "run/epdg/ha/applied.json"), GuardFile: filepath.Join(root, "run/epdg/ha/guard.nft"),

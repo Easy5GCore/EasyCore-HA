@@ -17,15 +17,7 @@ const vtysh = "vtysh"
 // configuration, and the floating addresses present on this node's
 // interfaces. Any failure is an "unknown" reading.
 func (n *Net) Routing(ctx context.Context) (ha.Routing, error) {
-	rj, err := n.run.Run(ctx, vtysh, "-c", "show ip ospf database router json")
-	if err != nil {
-		return ha.Routing{}, err
-	}
-	nj, err := n.run.Run(ctx, vtysh, "-c", "show ip ospf database network json")
-	if err != nil {
-		return ha.Routing{}, err
-	}
-	db, err := ospfview.ParseLSDB(rj, nj)
+	db, err := readLSDB(ctx, n.run)
 	if err != nil {
 		return ha.Routing{}, err
 	}
@@ -74,4 +66,18 @@ func (n *Net) ownStubs(ctx context.Context) bool {
 		}
 	}
 	return false
+}
+
+// readLSDB reads area 0's router- and network-LSAs from vtysh (the control
+// role and the bucket manager read the same database the same way).
+func readLSDB(ctx context.Context, run Runner) (ha.LSDB, error) {
+	rj, err := run.Run(ctx, vtysh, "-c", "show ip ospf database router json")
+	if err != nil {
+		return ha.LSDB{}, err
+	}
+	nj, err := run.Run(ctx, vtysh, "-c", "show ip ospf database network json")
+	if err != nil {
+		return ha.LSDB{}, err
+	}
+	return ospfview.ParseLSDB(rj, nj)
 }
