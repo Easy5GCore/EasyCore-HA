@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
@@ -83,13 +84,21 @@ func cmdRun(ctx context.Context, args []string, stderr io.Writer) error {
 		ctlMu sync.Mutex
 		ctl   *ha.Controller
 	)
+	// In dual-active the bucket manager serves the SWu addresses on both
+	// nodes; the controller below keeps the control role (the AAA).
+	var mgr *epdg.Manager
 	imgKick := make(chan struct{}, 1)
 	imgCheck := &imagesync.Checker{Run: imagesync.ExecRunner{}, Log: log}
-	onFilesChanged := func(context.Context, []string) error {
+	onFilesChanged := func(_ context.Context, changed []string) error {
 		imgCheck.Forget()
 		ctlMu.Lock()
-		c := ctl
+		c, bm := ctl, mgr
 		ctlMu.Unlock()
+		// A synced file the serving unit reads: a drained restart of it
+		// (the manager ignores every other file).
+		if bm != nil {
+			bm.OnFilesChanged(changed)
+		}
 		if c != nil {
 			c.InvalidateHealth()
 		}
@@ -131,8 +140,58 @@ func cmdRun(ctx context.Context, args []string, stderr io.Writer) error {
 		&imagesync.Server{Token: imgToken, Check: imgCheck, Active: imgActive, Log: log, Audit: ctl.RecordAudit}, log)
 	go imagesync.LoopKick(ctx, &imagesync.Client{Base: "http://" + imagesync.Addr(node.Peer.Link.String(), imagesync.DefaultPort),
 		Token: imgToken, Check: imgCheck, Log: log, Audit: ctl.RecordAudit}, imgActive, 30*time.Second, 5*time.Minute, imgKick, log)
+	var buckets roleBuckets
+	var mgrDone chan struct{}
+	if cfg.DualActive() {
+		m, done := startBuckets(ctx, *cfgPath, cfg, node, key, imgCheck, ctl.RecordAudit, log)
+		ctlMu.Lock()
+		mgr = m
+		ctlMu.Unlock()
+		buckets, mgrDone = m.RoleBuckets, done
+	}
 	sw := newRemoteSwitch(key, node, ctl.Status, ctl.Switchover, ctl.RecordAudit, log)
-	go serveRole(ctx, roleListen(&cfg, node), roleHandler(ctl.Status, node, cfg.Floating.Addresses, sw), log)
-	log.Info("starting the HA controller", "version", version, "node", string(node.ID), "peer", string(node.Peer.ID))
-	return ctl.Run(ctx)
+	go serveRole(ctx, roleListen(&cfg, node), roleHandler(ctl.Status, node, cfg.Floating.Addresses, sw, buckets), log)
+	log.Info("starting the HA controller", "version", version, "node", string(node.ID), "peer", string(node.Peer.ID), "mode", cfg.Mode)
+	err = ctl.Run(ctx)
+	if mgrDone != nil {
+		// On a host shutdown the manager signals its buckets Released
+		// before the process ends (bounded inside the manager).
+		select {
+		case <-mgrDone:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	return err
+}
+
+// startBuckets starts the dual-active bucket manager: its peer channel on
+// the pair link, its CLI socket and its loop. It runs until ctx ends.
+func startBuckets(ctx context.Context, cfgPath string, cfg epdg.Config, node hanode.Node, key []byte, images epdg.ImageChecker,
+	audit func(map[string]any), log *slog.Logger) (*epdg.Manager, chan struct{}) {
+	b := cfg.Buckets
+	boot, err := ha.ReadBootID()
+	if err != nil {
+		boot = "unknown"
+	}
+	peer := &epdg.UDPPeer{Key: epdg.BucketKey(key), Self: string(node.ID), Peer: string(node.Peer.ID),
+		Local:  netip.AddrPortFrom(node.Link, uint16(b.PeerPort)),
+		Remote: netip.AddrPortFrom(node.Peer.Link, uint16(b.PeerPort)),
+		// CLOCK_BOOTTIME only grows within a boot, so a restarted
+		// controller passes the peer's replay check at once.
+		Boot: boot, Seq: ha.BootTimeSeq, Now: time.Now, Log: log}
+	m := epdg.NewManager(node, cfg, epdg.WithBucketLogger(log), epdg.WithPeer(peer), epdg.WithBoot(boot), epdg.WithBucketImages(images),
+		epdg.WithAudit(audit), epdg.WithConfigLoader(func() (epdg.Config, error) { return epdg.LoadConfig(cfgPath) }))
+	go peer.Serve(ctx, m.Receive)
+	go func() {
+		if err := m.ServeSocket(ctx, epdg.DefaultBucketPaths(cfg).Socket, log); err != nil {
+			log.Error("the bucket socket stopped", "err", err)
+		}
+	}()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = m.Run(ctx)
+	}()
+	log.Info("starting the bucket manager", "buckets", len(b.Addresses), "peer_port", b.PeerPort)
+	return m, done
 }

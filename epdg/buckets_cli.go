@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"syscall"
@@ -359,6 +360,9 @@ func CommandTimeout(c Command) time.Duration {
 
 // ServeSocket serves the bucket socket at path until ctx ends (root only).
 func (m *Manager) ServeSocket(ctx context.Context, path string, log *slog.Logger) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
 	_ = os.Remove(path)
 	l, err := net.Listen("unix", path)
 	if err != nil {

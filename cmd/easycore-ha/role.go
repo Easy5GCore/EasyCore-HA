@@ -74,7 +74,14 @@ type roleInfo struct {
 	Peer       rolePeer        `json:"peer"`
 	Health     roleHealth      `json:"health"`
 	Switchover *roleSwitchover `json:"switchover,omitempty"`
+	// Mode is active-standby or dual-active; Buckets, in dual-active, who
+	// holds each bucket and who prefers it (no counts, no IMSIs).
+	Mode    string            `json:"mode"`
+	Buckets []epdg.RoleBucket `json:"buckets,omitempty"`
 }
+
+// roleBuckets is what the role adds in dual-active (nil: active-standby).
+type roleBuckets func() []epdg.RoleBucket
 
 func addr(a netip.Addr) string {
 	if !a.IsValid() {
@@ -117,7 +124,7 @@ func latest(a, b time.Time) time.Time {
 
 // roleHandler answers GET /ha/role (and HEAD) and, when sw is set, the
 // signed POST /ha/switchover; anything else is 404/405.
-func roleHandler(status func() ha.Status, node hanode.Node, floating []string, sw *remoteSwitch) http.Handler {
+func roleHandler(status func() ha.Status, node hanode.Node, floating []string, sw *remoteSwitch, buckets roleBuckets) http.Handler {
 	mux := http.NewServeMux()
 	if sw != nil {
 		mux.Handle(switchoverPath, sw)
@@ -132,6 +139,10 @@ func roleHandler(status func() ha.Status, node hanode.Node, floating []string, s
 		w.Header().Set("Cache-Control", "no-store")
 		ri := roleOf(status(), node, floating, time.Now())
 		ri.Switchover = sw.role()
+		ri.Mode = epdg.ModeActiveStandby
+		if buckets != nil {
+			ri.Mode, ri.Buckets = epdg.ModeDualActive, buckets()
+		}
 		_ = json.NewEncoder(w).Encode(ri)
 	})
 	return mux
