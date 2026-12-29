@@ -327,7 +327,8 @@ safe while the two nodes run different modes:
   active node adopts it (at once when the peer said Released, else after 3 s with no holder), the other drops it.
   A release of the control role (Make Active) drops bucket 0 before the controller signals Released, so the
   active-standby peer that takes over on that signal never announces `EPDG_IP` beside it; a kill gives it up on the
-  next tick and the peer waits for the stub to go, as on any kill. A peer not heard yet counts as active-standby for
+  next tick and the peer waits for the stub to go, as on any kill (with a peer not heard since the controller started,
+  a kill keeps it: nobody would take it over). A peer not heard yet counts as active-standby for
   adopting and as unknown for dropping: a controller restart keeps what the node holds. The other buckets keep their
   rules (an active-standby peer takes none, so the dual-active node adopts them). `buckets -json` shows `peer_mode`,
   `control_active` and `bucket0_follows_control`.

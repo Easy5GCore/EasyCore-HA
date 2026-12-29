@@ -141,11 +141,14 @@ func (m *Manager) dropZero(ctx context.Context) {
 
 // ControlRelease is the Net's hook: the control role is being given up. A
 // planned release (kill false) gives bucket 0 up before it returns, so it
-// is gone before the peer is told the service is released; a kill only
-// marks it (the peer's takeover waits for every stub to go, and the next
-// tick drops it: a kill must not wait for a tick).
+// is gone before the peer is told the service is released. A kill only
+// marks it, and only with the peer known to run active-standby (its
+// takeover waits for every stub to go, and the next tick drops it: a kill
+// must not wait for a tick); with the peer not heard since the controller
+// started (likely down), a kill keeps bucket 0 and its tunnels: no node
+// would take it over.
 func (m *Manager) ControlRelease(ctx context.Context, kill bool) error {
-	if !m.zeroFollows() {
+	if !m.zeroFollows() || (kill && !m.peerKnownAS()) {
 		return nil // a dual-active peer: bucket 0 follows the bucket rules
 	}
 	m.giveUp.Store(true)

@@ -385,6 +385,19 @@ func (ms *modeSim) makeActive(from *simNode) ha.SwitchoverResult {
 	return r
 }
 
+// makeActiveReady is Make Active the way the job must call it: once the
+// node that runs the switchover sees its peer as a standby that can take
+// over (eligible, caught up, the same identity). The peer's own status
+// says so a heartbeat earlier; a switchover asked in between is refused.
+func (ms *modeSim) makeActiveReady(from *simNode) ha.SwitchoverResult {
+	ms.w.t.Helper()
+	ms.wait("Make Active: "+string(from.node.ID)+" sees its peer ready", 60*time.Second, func() bool {
+		p := ms.status(from).Peer
+		return p.Role == ha.RoleStandby && p.Eligible && p.CaughtUp && p.IdentityOK
+	})
+	return ms.makeActive(from)
+}
+
 func (ms *modeSim) role(n *simNode) ha.Role {
 	if n.c == nil || n.c.ctl == nil {
 		return ""
@@ -923,7 +936,7 @@ func (ms *modeSim) forward1(s, x *simNode) {
 func (ms *modeSim) forward2(s, x *simNode) {
 	t := ms.w.t
 	t.Helper()
-	if r := ms.makeActive(x); !r.Accepted {
+	if r := ms.makeActiveReady(x); !r.Accepted {
 		t.Fatalf("step 2: Make Active %s->%s refused: %s", x.node.ID, s.node.ID, r.Reason)
 	}
 	ms.wait("step 2: the control role and bucket 0 on the new active", 60*time.Second, func() bool {
@@ -1042,7 +1055,7 @@ func (ms *modeSim) back3(x, s *simNode) {
 func (ms *modeSim) back4(x, s *simNode) {
 	t := ms.w.t
 	t.Helper()
-	if r := ms.makeActive(x); !r.Accepted {
+	if r := ms.makeActiveReady(x); !r.Accepted {
 		t.Fatalf("Make Active %s->%s refused: %s", x.node.ID, s.node.ID, r.Reason)
 	}
 	ms.wait("the service on the active-standby node", 60*time.Second, func() bool {

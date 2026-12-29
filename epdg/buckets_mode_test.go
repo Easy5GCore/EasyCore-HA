@@ -174,6 +174,16 @@ func TestZeroFollowsControl(t *testing.T) {
 	if w.layout() != "a b a b" {
 		t.Fatalf("bucket 0 stayed on b: %s", w.layout())
 	}
+	// A kill of a's control role (the peer known to run active-standby):
+	// bucket 0 goes on the next tick, and a does not take it again while
+	// its role is still active.
+	if err := a.m.ControlRelease(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	w.run(5 * time.Second)
+	if w.layout() != "- b a b" {
+		t.Fatalf("after a kill: layout %s", w.layout())
+	}
 }
 
 // With the peer heard in dual-active the rule is off: the hook does
@@ -207,6 +217,15 @@ func TestZeroKeptWhilePeerUnknown(t *testing.T) {
 	w.run(10 * time.Second)
 	if w.layout() != "a b a b" {
 		t.Fatalf("layout %s", w.layout())
+	}
+	// A kill of the control role then keeps it too (the peer is likely
+	// down: nobody would take it over).
+	if err := w.a().m.ControlRelease(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	w.run(5 * time.Second)
+	if w.layout() != "a b a b" {
+		t.Fatalf("after a kill: layout %s", w.layout())
 	}
 }
 
