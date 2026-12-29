@@ -342,7 +342,9 @@ safe while the two nodes run different modes:
   copies it from the active node to a peer that may run the other mode.
 
 The order, with S the control role's standby and X its active node. Each mode change is the kit's
-`POST /api/v1/ha/mode` (render, then restart the controller); every step waits for its check.
+`POST /api/v1/ha/mode` on a control standby (render, then restart the controller); every step waits for its check.
+Make Active waits until the node that runs it shows its peer as a standby that is eligible, caught up and
+`identity_ok` (its own status says so a heartbeat earlier, and a switchover asked in between is refused).
 
 To dual-active (prerequisites: the ePDG's S2b and SWm on each node's own addresses; this controller and kit on both
 nodes; the environment file with both overrides, `compose.aa.yml`, `epdg-serve.service` and `epdgserve.slice` on both):
