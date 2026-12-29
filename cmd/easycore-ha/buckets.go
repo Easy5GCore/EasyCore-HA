@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ import (
 //	easycore-ha buckets [-json]
 //	easycore-ha buckets events [-after SEQ] [-limit N] [-json]
 //	easycore-ha buckets reload [-json]
+//	easycore-ha buckets retire [-force] [-json]
 //	easycore-ha bucket move -addr A -to a|b [-force] [-json]
 //	easycore-ha bucket drain -node a|b [-force] [-json]
 //	easycore-ha bucket undrain -node a|b [-json]
@@ -53,7 +55,7 @@ func printJSON(w io.Writer, v any) error {
 	return enc.Encode(v)
 }
 
-// cmdBuckets is `easycore-ha buckets [events|reload]`.
+// cmdBuckets is `easycore-ha buckets [events|reload|retire]`.
 func cmdBuckets(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	sub := ""
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -64,12 +66,16 @@ func cmdBuckets(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	asJSON := fs.Bool("json", false, "print JSON")
 	after := fs.Uint64("after", 0, "events: the sequence number to read after")
 	limit := fs.Int("limit", 0, "events: at most this many (default and most: 10000)")
+	force := fs.Bool("force", false, "retire: release the buckets even with calls on them (they drop)")
 	if err := parse(fs, args); err != nil {
 		return err
 	}
 	cfg, err := loadMode(*cfgPath)
 	if err != nil {
 		return err
+	}
+	if sub == "retire" {
+		return cmdRetire(ctx, cfg, *force, *asJSON, stdout)
 	}
 	if !cfg.DualActive() {
 		// EasyManager reads this to tell a kit that supports buckets on an
@@ -112,9 +118,41 @@ func cmdBuckets(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	case "reload":
 		return runBucketCommand(ctx, c, epdg.Command{Kind: "reload"}, "Reload", *asJSON, stdout)
 	}
-	fmt.Fprintf(stderr, "easycore-ha buckets: unknown %q (events or reload)\n", sub)
+	fmt.Fprintf(stderr, "easycore-ha buckets: unknown %q (events, reload or retire)\n", sub)
 	return errUsage
 }
+
+// cmdRetire is `easycore-ha buckets retire`: this node leaves dual-active
+// (before its controller restarts in active-standby). The running bucket
+// manager does it, whatever the file says by now (a render may have come
+// first); with none running there is nothing to retire but a leftover
+// bucket guard.
+func cmdRetire(ctx context.Context, cfg epdg.Config, force, asJSON bool, stdout io.Writer) error {
+	sock := epdg.DefaultBucketPaths(cfg).Socket
+	if !cfg.DualActive() && !socketPresent(sock) {
+		r := epdg.Result{Accepted: true, Reason: "no bucket manager runs: nothing to retire", Moved: []string{}, SkippedCalls: []string{}}
+		if removed, err := epdg.RemoveBucketGuard(ctx, retireRunner, ""); err != nil {
+			return err
+		} else if removed {
+			r.Reason = "no bucket manager runs: removed the leftover bucket guard"
+		}
+		if asJSON {
+			return printJSON(stdout, r)
+		}
+		fmt.Fprintf(stdout, "Retire: Accepted\nReason: %s\n", r.Reason)
+		return nil
+	}
+	return runBucketCommand(ctx, newBucketClient(sock), epdg.Command{Kind: "retire", Force: force}, "Retire", asJSON, stdout)
+}
+
+// socketPresent and retireRunner are replaced by tests.
+var (
+	socketPresent = func(path string) bool {
+		fi, err := os.Stat(path)
+		return err == nil && fi.Mode()&os.ModeSocket != 0
+	}
+	retireRunner epdg.Runner = epdg.ExecRunner{}
+)
 
 // cmdBucket is `easycore-ha bucket move|drain|undrain|handback|rebalance`.
 func cmdBucket(ctx context.Context, args []string, stdout, stderr io.Writer) error {

@@ -115,12 +115,21 @@ func cmdRun(ctx context.Context, args []string, stderr io.Writer) error {
 	go data.Serve(ctx)
 	// The container images the services need: a standby without one is not
 	// eligible, and copies it from the active node over the pair link.
-	network := epdg.New(node, cfg, epdg.WithLogger(log), epdg.WithPauser(data), epdg.WithImages(imgCheck))
+	// In dual-active, bucket 0 (the service address) follows the control
+	// role while the peer runs active-standby (a mode switch under way): the
+	// network part tells the bucket manager before the control role goes,
+	// through hook (the manager starts after the controller exists).
+	hook := &controlHook{}
+	opts := []epdg.Option{epdg.WithLogger(log), epdg.WithPauser(data), epdg.WithImages(imgCheck)}
+	if cfg.DualActive() {
+		opts = append(opts, epdg.WithControlHook(hook))
+	}
+	network := epdg.New(node, cfg, opts...)
 	actions, err := ha.NewActions(network, data)
 	if err != nil {
 		return err
 	}
-	hc := ha.Config{Node: node, Key: key, Actions: actions, Log: log, SocketGID: -1, RestartCounterFiles: map[string]string{}}
+	hc := ha.Config{Node: node, Key: key, Actions: actions, Log: log, SocketGID: -1, RestartCounterFiles: map[string]string{}, Mode: pairMode(cfg)}
 	if cfg.RestartCounter != "" {
 		hc.RestartCounterDir = filepath.Dir(cfg.RestartCounter)
 		hc.RestartCounterFiles = map[string]string{"epdg": cfg.RestartCounter}
@@ -143,11 +152,14 @@ func cmdRun(ctx context.Context, args []string, stderr io.Writer) error {
 	var buckets roleBuckets
 	var mgrDone chan struct{}
 	if cfg.DualActive() {
-		m, done := startBuckets(ctx, *cfgPath, cfg, node, key, imgCheck, ctl.RecordAudit, log)
+		m, done := startBuckets(ctx, *cfgPath, cfg, node, key, imgCheck, ctl.RecordAudit, controlView(ctl.Status), log)
 		ctlMu.Lock()
 		mgr = m
 		ctlMu.Unlock()
+		hook.set(m)
 		buckets, mgrDone = m.RoleBuckets, done
+	} else {
+		dualActiveLeftovers(ctx, epdg.ExecRunner{}, log)
 	}
 	sw := newRemoteSwitch(key, node, ctl.Status, ctl.Switchover, ctl.RecordAudit, log)
 	go serveRole(ctx, roleListen(&cfg, node), roleHandler(ctl.Status, node, cfg.Floating.Addresses, sw, buckets), log)
@@ -167,7 +179,7 @@ func cmdRun(ctx context.Context, args []string, stderr io.Writer) error {
 // startBuckets starts the dual-active bucket manager: its peer channel on
 // the pair link, its CLI socket and its loop. It runs until ctx ends.
 func startBuckets(ctx context.Context, cfgPath string, cfg epdg.Config, node hanode.Node, key []byte, images epdg.ImageChecker,
-	audit func(map[string]any), log *slog.Logger) (*epdg.Manager, chan struct{}) {
+	audit func(map[string]any), control func() epdg.ControlView, log *slog.Logger) (*epdg.Manager, chan struct{}) {
 	b := cfg.Buckets
 	boot, err := ha.ReadBootID()
 	if err != nil {
@@ -180,7 +192,7 @@ func startBuckets(ctx context.Context, cfgPath string, cfg epdg.Config, node han
 		// controller passes the peer's replay check at once.
 		Boot: boot, Seq: ha.BootTimeSeq, Now: time.Now, Log: log}
 	m := epdg.NewManager(node, cfg, epdg.WithBucketLogger(log), epdg.WithPeer(peer), epdg.WithBoot(boot), epdg.WithBucketImages(images),
-		epdg.WithAudit(audit), epdg.WithConfigLoader(func() (epdg.Config, error) { return epdg.LoadConfig(cfgPath) }))
+		epdg.WithAudit(audit), epdg.WithConfigLoader(func() (epdg.Config, error) { return epdg.LoadConfig(cfgPath) }), epdg.WithControl(control))
 	go peer.Serve(ctx, m.Receive)
 	go func() {
 		if err := m.ServeSocket(ctx, epdg.DefaultBucketPaths(cfg).Socket, log); err != nil {
@@ -194,4 +206,65 @@ func startBuckets(ctx context.Context, cfgPath string, cfg epdg.Config, node han
 	}()
 	log.Info("starting the bucket manager", "buckets", len(b.Addresses), "peer_port", b.PeerPort)
 	return m, done
+}
+
+// pairMode is the mode the heartbeat tells the peer: empty for
+// active-standby, so that heartbeat is an older version's, byte for byte.
+func pairMode(cfg epdg.Config) string {
+	if cfg.DualActive() {
+		return epdg.ModeDualActive
+	}
+	return ""
+}
+
+// controlView is what the bucket manager reads of the control role.
+func controlView(status func() ha.Status) func() epdg.ControlView {
+	return func() epdg.ControlView {
+		st := status()
+		return epdg.ControlView{Active: st.Role == ha.RoleActive, PeerHeard: !st.Peer.SeenLink.IsZero() || !st.Peer.SeenMgmt.IsZero(),
+			PeerMode: st.Peer.Mode, PeerReleased: st.Peer.Released}
+	}
+}
+
+// controlHook forwards the network part's control release to the bucket
+// manager once it runs.
+type controlHook struct {
+	mu sync.Mutex
+	m  *epdg.Manager
+}
+
+func (h *controlHook) set(m *epdg.Manager) {
+	h.mu.Lock()
+	h.m = m
+	h.mu.Unlock()
+}
+
+func (h *controlHook) ControlRelease(ctx context.Context, kill bool) error {
+	h.mu.Lock()
+	m := h.m
+	h.mu.Unlock()
+	if m == nil {
+		return nil
+	}
+	return m.ControlRelease(ctx, kill)
+}
+
+// dualActiveLeftovers: a node that starts in active-standby after
+// dual-active without `easycore-ha buckets retire` must not keep the bucket
+// guard (it drops the service address, bucket 0, as not held); a serving
+// daemon still running is only reported (the kit stops it; this node is not
+// eligible while its XDP program is attached).
+func dualActiveLeftovers(ctx context.Context, run epdg.Runner, log *slog.Logger) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	removed, err := epdg.RemoveBucketGuard(ctx, run, "")
+	switch {
+	case err != nil:
+		log.Error("active-standby: the dual-active bucket guard is still there", "err", err)
+	case removed:
+		log.Warn("active-standby: removed the bucket guard dual-active left (buckets retire did not run)")
+	}
+	if _, err := os.Stat(hanode.RunDir + "/serving"); err == nil {
+		log.Warn("active-standby: the dual-active serving marker is still there: stop epdg-serve.service (buckets retire did not run)", "marker", hanode.RunDir+"/serving")
+	}
 }
