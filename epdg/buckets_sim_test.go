@@ -111,8 +111,10 @@ type simNode struct {
 	unit     bool
 	unitAt   time.Time
 	unitFail bool // the ePDG stops answering its status
-	starts   int
-	stops    int
+	// statusSlow: only the status does not answer (sockets bound, phones served): a daemon waiting on a slow AAA
+	statusSlow bool
+	starts     int
+	stops      int
 
 	addrs    map[string][]netip.Prefix
 	costs    map[string]int
@@ -404,6 +406,9 @@ func (n *simNode) httpGet(context.Context, string) ([]byte, int, error) {
 	if !n.unit || n.unitFail {
 		return nil, 0, errors.New("connection refused")
 	}
+	if n.statusSlow {
+		return nil, 0, context.DeadlineExceeded
+	}
 	return fmt.Appendf(nil, `{"uptime_seconds": %.1f}`, n.w.now.Sub(n.unitAt).Seconds()), 200, nil
 }
 
@@ -421,6 +426,12 @@ func (n *simNode) unitDownLocked() {
 func (n *simNode) failServing(on bool) {
 	n.w.mu.Lock()
 	n.unitFail = on
+	n.w.mu.Unlock()
+}
+
+func (n *simNode) slowStatus(on bool) {
+	n.w.mu.Lock()
+	n.statusSlow = on
 	n.w.mu.Unlock()
 }
 

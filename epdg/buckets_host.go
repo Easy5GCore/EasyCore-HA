@@ -73,7 +73,7 @@ func (m *Manager) servingHealth(ctx context.Context) string {
 	}
 	body, code, err := m.get(ctx, s.StatusURL)
 	if err != nil || code != http.StatusOK || !m.t.serving.uptime.next(body, m.now()) {
-		return "status"
+		return healthStatus
 	}
 	return ""
 }
@@ -127,8 +127,15 @@ func (m *Manager) servingStep(ctx context.Context, v *view) {
 			m.log.Warn("buckets: serving is unhealthy", "why", v.health)
 		}
 		s.why = "unhealthy: " + v.health
-		if now.Sub(s.failingSince) >= servingFail {
-			m.servingDown(ctx, now, fmt.Sprintf("serving unhealthy for %s: %s", servingFail, v.health))
+		limit := servingFail
+		if v.health == healthStatus && !m.peerTaking(now) {
+			// The unit runs, its sockets are bound and its programs attached, only the status does not answer, and
+			// no peer takes the buckets: giving them up ends every session here and helps no one. A daemon waiting
+			// on a slow AAA answers late (the lab, 2026-12-29: the node flapped every minute after a failover).
+			limit = servingFailAlone
+		}
+		if now.Sub(s.failingSince) >= limit {
+			m.servingDown(ctx, now, fmt.Sprintf("serving unhealthy for %s: %s", limit, v.health))
 		}
 	}
 }

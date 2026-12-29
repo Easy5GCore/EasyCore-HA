@@ -83,6 +83,10 @@ const (
 	releaseHold = 20 * time.Second
 	// servingFail: serving unhealthy this long gives every bucket up.
 	servingFail = 10 * time.Second
+	// servingFailAlone: the same when only the status fails and the peer takes no buckets.
+	servingFailAlone = 60 * time.Second
+	// healthStatus: the serving health when only the status URL fails.
+	healthStatus = "status"
 	// servingBackoff: the wait before serving is started again.
 	servingBackoff = 30 * time.Second
 	// adoptSettle: a held bucket's stub must show in the own router-LSA

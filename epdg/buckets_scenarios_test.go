@@ -311,6 +311,34 @@ func TestSimServingDown(t *testing.T) {
 	}
 }
 
+// Alone (the peer is dead), a status that does not answer keeps the buckets for servingFailAlone, not servingFail:
+// with no one to take them, giving them up only ends every session here (the lab, 2026-12-29: a daemon waiting on
+// a slow AAA after a failover, and the node flapped every minute).
+func TestSimServingStatusAlone(t *testing.T) {
+	w := newSim(t, 41)
+	w.addUEs(1)
+	w.startPair()
+	w.run(10 * time.Second)
+	w.b().kill()
+	w.until("a adopts b's buckets", w.dead+15*time.Second, func() bool { return w.layout() == "a a a a" })
+	w.a().slowStatus(true)
+	w.run(servingFailAlone - 5*time.Second)
+	if got := w.layout(); got != "a a a a" || !w.a().unit {
+		t.Fatalf("gave up within servingFailAlone with no peer to take the buckets: %s", got)
+	}
+	w.until("a gives serving up after servingFailAlone", 15*time.Second, func() bool { return !w.a().unit })
+}
+
+// With the peer taking buckets, the same status failure gives them up after servingFail.
+func TestSimServingStatusWithPeer(t *testing.T) {
+	w := newSim(t, 42)
+	w.addUEs(1)
+	w.startPair()
+	w.run(10 * time.Second)
+	w.a().slowStatus(true)
+	w.until("b adopts a's buckets", servingFail+6*time.Second, func() bool { return w.layout() == "b b b b" })
+}
+
 // The flap guard: a bucket moved more than three times in ten minutes is
 // pinned; a move is refused then, a forced one goes and lifts the pin.
 func TestSimFlapGuard(t *testing.T) {
