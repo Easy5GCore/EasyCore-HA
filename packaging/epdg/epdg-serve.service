@@ -25,6 +25,8 @@ ExecStart=/usr/bin/docker compose -p ${EPDG_PROJECT} -f ${EPDG_COMPOSE} -f ${EPD
 # The manager stops the unit only with no bucket held (a drained restart,
 # serving down, a host shutdown): its SIGTERM releases what is left.
 ExecStop=/usr/bin/docker compose -p ${EPDG_PROJECT} -f ${EPDG_COMPOSE} -f ${EPDG_COMPOSE_AA} stop -t 15 epdg
+# `docker compose up` (attached) exits 130 when its container stops: a stop, not a failure.
+SuccessExitStatus=130 143
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=30
