@@ -130,6 +130,10 @@ func (m *Manager) answerCommands(ctx context.Context, v *view, in taken) {
 		}
 		reply := func(res Result) { pc.reply <- m.finish(res) }
 		m.auditCmd(pc.c, "")
+		if pc.c.Kind == "retire" {
+			reply(m.retire(ctx, v, pc.c.Force))
+			continue
+		}
 		m.startCommand(v, pc.c, reply)
 	}
 }

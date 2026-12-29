@@ -58,6 +58,15 @@ type simWorld struct {
 	dual      []string
 	ecmp      []string
 	cancel    []context.CancelFunc
+
+	// ms is the mixed-pair sim's part (mode_sim_test.go): real controllers
+	// for the control role; nil in the bucket-only sims.
+	ms *modeSim
+	// stepCh is closed at each step (a simulated sleep waits on it).
+	stepCh chan struct{}
+	// swuOff: the core gives the phones no SWu bucket list: a phone that
+	// attaches again goes to bucket 0, the service address.
+	swuOff bool
 }
 
 type simDG struct {
@@ -114,12 +123,22 @@ type simNode struct {
 	d        *simDaemon
 	bad      []string
 	cmds     []string
+
+	// c is the control role run by a real controller (mode sim only);
+	// mopts are more manager options.
+	c     *ctlState
+	mopts []BucketOption
 }
 
-// simUE is a phone with one IKE SA on its bucket address.
+// simUE is a phone with one IKE SA on its bucket address (home: the one
+// the core gives it; addr: the one it uses now).
 type simUE struct {
-	imsi    string
-	addr    netip.Addr
+	imsi string
+	addr netip.Addr
+	home netip.Addr
+	// via: the node's serving ePDG ("serve") or its active-standby
+	// epdg-main ("main").
+	via     string
 	call    bool
 	on      *simNode
 	retryAt time.Time
@@ -161,7 +180,8 @@ func simNodePair() (hanode.Node, hanode.Node) {
 func newSim(t *testing.T, seed int64) *simWorld {
 	t.Helper()
 	w := &simWorld{t: t, cfg: simConfig(t, nil), key: BucketKey([]byte("sim pair key")), rng: rand.New(rand.NewSource(seed)),
-		now: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC), prop: 300 * time.Millisecond, dead: 40 * time.Second, chanDelay: 20 * time.Millisecond}
+		now: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC), prop: 300 * time.Millisecond, dead: 40 * time.Second, chanDelay: 20 * time.Millisecond,
+		stepCh: make(chan struct{})}
 	na, nb := simNodePair()
 	for i, nd := range []hanode.Node{na, nb} {
 		root := t.TempDir()
@@ -226,6 +246,7 @@ func (n *simNode) boot() {
 	for i := range w.cfg.Buckets.Addresses {
 		n.addrs[w.cfg.Buckets.LinkName(i)] = nil
 	}
+	n.addrs["svc0"] = nil
 	n.costs, n.notHeld, n.guardSet, n.routes = map[string]int{}, map[netip.Addr]bool{}, false, map[string]string{}
 	n.unit, n.unitFail, n.stopping = false, false, false
 	n.d.accepting, n.d.fail = map[netip.Addr]bool{}, false
@@ -241,11 +262,12 @@ func (n *simNode) boot() {
 // startController starts easycore-ha (a new process on the same boot).
 func (n *simNode) startController() {
 	w := n.w
-	n.m = NewManager(n.node, n.cfg, WithBucketRunner(simRunner{n}), WithBucketPaths(n.paths), WithBucketLogger(simLogger(w.t, string(n.node.ID))),
-		WithBucketClock(func() time.Time { return w.now }), WithBucketHTTPGet(n.httpGet), WithDaemon(n.d),
+	opts := []BucketOption{WithBucketRunner(simRunner{n}), WithBucketPaths(n.paths), WithBucketLogger(simLogger(w.t, string(n.node.ID))),
+		WithBucketClock(w.Now), WithBucketHTTPGet(n.httpGet), WithDaemon(n.d),
 		WithLSDB(func(context.Context) (ha.LSDB, error) { return w.lsdb(n) }), WithBucketAllAddrs(n.allAddrs),
 		WithPeer(simSender{n}), WithBoot(fmt.Sprintf("boot-%s-%d", n.node.ID, n.bootN)),
-		WithConfigLoader(func() (Config, error) { return n.cfg, nil }))
+		WithConfigLoader(func() (Config, error) { return n.cfg, nil })}
+	n.m = NewManager(n.node, n.cfg, append(opts, n.mopts...)...)
 	peer := w.peerOf(n)
 	n.recv = &UDPPeer{Key: w.key, Self: string(n.node.ID), Peer: string(peer.node.ID), Remote: netip.AddrPortFrom(peer.node.Link, 7847),
 		Now: func() time.Time { return w.now }, Log: newDiscardLogger()}
@@ -335,6 +357,14 @@ func (n *simNode) snapLocked() {
 			s.stubs[a] = c
 		}
 	}
+	// The control role's floating addresses (mode sim).
+	for _, p := range n.addrs["svc0"] {
+		c, ok := n.costs["svc0"]
+		if !ok {
+			c = 10
+		}
+		s.stubs[p.Addr()] = c
+	}
 	n.snaps = append(n.snaps, s)
 }
 
@@ -381,7 +411,7 @@ func (n *simNode) unitDownLocked() {
 	n.unit = false
 	n.d.accepting = map[netip.Addr]bool{}
 	for _, u := range n.w.ues {
-		if u.on == n {
+		if u.on == n && u.via != "main" {
 			u.on, u.retryAt = nil, n.w.now.Add(500*time.Millisecond)
 		}
 	}
@@ -421,8 +451,27 @@ func (n *simNode) writeProc() {
 				ip[3], ip[2], ip[1], ip[0], ln.Addr.Port(), st)
 		}
 	}
+	if n.c != nil {
+		n.w.mu.Lock()
+		ls := n.c.listenersLocked()
+		n.w.mu.Unlock()
+		for _, ln := range ls {
+			ip := ln.Addr.Addr().As4()
+			st := "07"
+			if ln.Proto == "tcp" {
+				st = "0A"
+			}
+			files[ln.Proto] += fmt.Sprintf("   0: %02X%02X%02X%02X:%04X 00000000:0000 %s 00000000:00000000 00:00000000 00000000     0        0 1 1 0\n",
+				ip[3], ip[2], ip[1], ip[0], ln.Addr.Port(), st)
+		}
+	}
 	for name, c := range files {
-		if err := os.WriteFile(filepath.Join(n.paths.ProcNet, name), []byte(c), 0o644); err != nil {
+		// Atomic: the controller's readers read these at any time.
+		p := filepath.Join(n.paths.ProcNet, name)
+		if err := os.WriteFile(p+".new", []byte(c), 0o644); err != nil {
+			n.w.t.Fatal(err)
+		}
+		if err := os.Rename(p+".new", p); err != nil {
 			n.w.t.Fatal(err)
 		}
 	}
@@ -518,6 +567,17 @@ func (r simRunner) Run(_ context.Context, name string, args ...string) (string, 
 		}
 		n.notHeld, n.guardSet = parseGuardSet(string(b)), true
 		return "", nil
+	case name == "nft" && arg(0) == "delete" && arg(1) == "table":
+		n.cmds = append(n.cmds, line)
+		n.notHeld, n.guardSet = map[netip.Addr]bool{}, false
+		return "", nil
+	case name == "ip" && arg(0) == "route" && arg(1) == "del":
+		n.cmds = append(n.cmds, line)
+		if slices.Contains(args, "src") {
+			n.badf("%s: the bucket manager removes a route with a source", line)
+		}
+		delete(n.routes, arg(2))
+		return "", nil
 	case name == "nft" && arg(0) == "list":
 		if !n.guardSet {
 			return "", errors.New("No such file or directory")
@@ -552,13 +612,19 @@ func (r simRunner) Run(_ context.Context, name string, args ...string) (string, 
 		n.routes[arg(2)] = strings.Join(args[2:], " ") + "\n"
 		return "", nil
 	case name == "bpftool":
-		if !n.unit {
-			return `[{"xdp":[],"tc":[]}]`, nil
-		}
-		return `[{"xdp":[{"devname":"ens19","ifindex":3}],"tc":[{"devname":"vc-xfrm0","ifindex":9,"kind":"tcx/ingress"}]}]`, nil
+		return n.bpfLocked(), nil
 	}
 	n.badf("unexpected command %q", line)
 	return "", fmt.Errorf("unexpected command %q", line)
+}
+
+// bpfLocked is bpftool's answer: the ePDG's programs while one runs (the
+// serving one, or an active-standby epdg-main once it is up).
+func (n *simNode) bpfLocked() string {
+	if !n.unit && (n.c == nil || !n.c.boundLocked(unitMain)) {
+		return `[{"xdp":[],"tc":[]}]`
+	}
+	return `[{"xdp":[{"devname":"ens19","ifindex":3}],"tc":[{"devname":"vc-xfrm0","ifindex":9,"kind":"tcx/ingress"}]}]`
 }
 
 func parseGuardSet(script string) map[netip.Addr]bool {
@@ -696,6 +762,10 @@ func (d *simDaemon) Release(_ context.Context, a netip.Addr, r ReleaseRequest) (
 func (w *simWorld) lsdb(x *simNode) (ha.LSDB, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.lsdbLocked(x)
+}
+
+func (w *simWorld) lsdbLocked(x *simNode) (ha.LSDB, error) {
 	if !x.routerUp {
 		return ha.LSDB{}, errors.New("vtysh: ospfd is not running")
 	}
@@ -787,7 +857,7 @@ func (w *simWorld) addUEs(perBucket int) {
 	defer w.mu.Unlock()
 	for i, a := range w.cfg.Buckets.Addrs() {
 		for j := range perBucket {
-			w.ues = append(w.ues, &simUE{imsi: fmt.Sprintf("00101%010d", i*100+j), addr: a, retryAt: w.now})
+			w.ues = append(w.ues, &simUE{imsi: fmt.Sprintf("00101%010d", i*100+j), addr: a, home: a, retryAt: w.now})
 		}
 	}
 }
@@ -820,7 +890,7 @@ func (w *simWorld) setCall(u *simUE, on bool) {
 func (w *simWorld) ueStepLocked() {
 	for _, u := range w.ues {
 		if u.on != nil {
-			if _, ok := u.on.announcesLocked(u.addr); ok && u.on.unit {
+			if _, ok := u.on.announcesLocked(u.addr); ok && u.on.upLocked(u) {
 				u.stale = time.Time{}
 				continue
 			}
@@ -836,6 +906,9 @@ func (w *simWorld) ueStepLocked() {
 			continue
 		}
 		u.retryAt = w.now.Add(time.Second)
+		if u.addr = u.home; w.swuOff {
+			u.addr = w.cfg.Buckets.Addrs()[0]
+		}
 		var best *simNode
 		bestCost := 0
 		for _, n := range w.n {
@@ -843,15 +916,33 @@ func (w *simWorld) ueStepLocked() {
 				best, bestCost = n, c
 			}
 		}
-		if best == nil || !best.unit || best.unitFail || !best.local(u.addr) {
+		if best == nil {
+			continue
+		}
+		if best.c != nil && best.c.mode == "" {
+			// Active-standby: epdg-main serves the service address.
+			if best.c.boundLocked(unitMain) && best.local(u.addr) {
+				u.on, u.via = best, "main"
+			}
+			continue
+		}
+		if !best.unit || best.unitFail || !best.local(u.addr) {
 			continue
 		}
 		if !best.d.accepts(u.addr) {
 			best.d.initDropped[u.addr]++
 			continue
 		}
-		u.on = best
+		u.on, u.via = best, "serve"
 	}
+}
+
+// upLocked: the ePDG that has u's tunnel still runs.
+func (n *simNode) upLocked(u *simUE) bool {
+	if u.via == "main" {
+		return n.c != nil && n.c.runningLocked(unitMain)
+	}
+	return n.unit
 }
 
 func (w *simWorld) uesOn(n *simNode, i int) int {
@@ -872,7 +963,13 @@ func (w *simWorld) uesOn(n *simNode, i int) int {
 func (w *simWorld) step() {
 	w.mu.Lock()
 	w.now = w.now.Add(simStep)
+	close(w.stepCh)
+	w.stepCh = make(chan struct{})
 	w.mu.Unlock()
+	if w.ms != nil {
+		w.ms.hostStep()
+		w.ms.barrier()
+	}
 	w.deliver()
 	for _, n := range w.n {
 		if n.running && !w.now.Before(n.next) {
@@ -885,7 +982,40 @@ func (w *simWorld) step() {
 	w.mu.Lock()
 	w.ueStepLocked()
 	w.checkDualLocked()
+	if w.ms != nil {
+		w.ms.checkLocked()
+	}
 	w.mu.Unlock()
+	if w.ms != nil {
+		w.ms.checkRoles()
+	}
+}
+
+// Now is the simulated time (any goroutine).
+func (w *simWorld) Now() time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.now
+}
+
+// sleep waits d of simulated time (or until ctx ends).
+func (w *simWorld) sleep(ctx context.Context, d time.Duration) {
+	w.mu.Lock()
+	until := w.now.Add(d)
+	w.mu.Unlock()
+	for {
+		w.mu.Lock()
+		done, ch := !w.now.Before(until), w.stepCh
+		w.mu.Unlock()
+		if done {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ch:
+		}
+	}
 }
 
 func (w *simWorld) run(d time.Duration) {

@@ -73,6 +73,9 @@ type tickState struct {
 	daemonOK bool
 	// movesMade are this node's moves (not forced) of the last 10 minutes.
 	movesMade []time.Time
+	// retired: this node leaves dual-active (buckets retire): it holds,
+	// serves and changes nothing until the controller restarts.
+	retired bool
 }
 
 type servingState struct {

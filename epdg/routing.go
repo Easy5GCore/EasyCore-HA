@@ -22,6 +22,14 @@ func (n *Net) Routing(ctx context.Context) (ha.Routing, error) {
 		return ha.Routing{}, err
 	}
 	out := ha.Routing{LSDB: db, Floating: sortedAddrs(n.floating)}
+	// Dual-active: the identity covers bucket 0 too, the service address
+	// the floating set has in active-standby, so the two modes agree while
+	// a pair switches (both nodes must also agree on the AAA's addresses).
+	if n.cfg.DualActive() && n.cfg.Buckets != nil && !n.legacyIdentity {
+		if bs := n.cfg.Buckets.Addrs(); len(bs) > 0 {
+			out.IdentityExtra = bs[:1]
+		}
+	}
 	// The DR is informational (an alert when it is not the upstream
 	// router): a failed reading leaves it unknown.
 	if ij, err := n.run.Run(ctx, vtysh, "-c", "show ip ospf interface json"); err == nil {

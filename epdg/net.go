@@ -73,10 +73,28 @@ type Net struct {
 	// netlink.
 	settle, netlinkAfter time.Duration
 
+	// hook is told before the control role is given up (dual-active: the
+	// bucket manager gives bucket 0 up with it while the peer runs
+	// active-standby).
+	hook ControlHook
+	// legacyIdentity: the identity covers the floating set alone, as
+	// v0.6.0-aa.1 did (tests of a pair with such a node).
+	legacyIdentity bool
+
 	mu     sync.Mutex
 	since  map[string]time.Time // check -> first seen failing
 	uptime uptimeRead
 }
+
+// ControlHook is told before the control role is given up in dual-active:
+// a release (kill false: in order) or a kill (kill true: at once). An error
+// of a release makes the controller kill instead.
+type ControlHook interface {
+	ControlRelease(ctx context.Context, kill bool) error
+}
+
+// WithControlHook tells h before the control role is given up (dual-active).
+func WithControlHook(h ControlHook) Option { return func(n *Net) { n.hook = h } }
 
 type uptimeRead struct {
 	at time.Time
@@ -796,6 +814,13 @@ func (n *Net) giveBack(ctx context.Context) error {
 // cleanup.
 func (n *Net) Release(ctx context.Context) error {
 	n.log.Info("ePDG network: releasing")
+	// Dual-active with a peer in active-standby: bucket 0 goes with the
+	// control role, before the peer is told the service is released.
+	if n.cfg.DualActive() && n.hook != nil {
+		if err := n.hook.ControlRelease(ctx, false); err != nil {
+			return fmt.Errorf("give bucket 0 up with the control role: %w", err)
+		}
+	}
 	var errs []error
 	if err := n.stopUnits(ctx); err != nil {
 		if stopped(ctx, err) {
@@ -915,6 +940,11 @@ func (n *Net) Kill(ctx context.Context) error {
 		}
 		errs = append(errs, err)
 		return !stopped(ctx, err)
+	}
+	if n.cfg.DualActive() && n.hook != nil {
+		if err := n.hook.ControlRelease(ctx, true); err != nil && !keep(fmt.Errorf("give bucket 0 up with the control role: %w", err)) {
+			return errors.Join(errs...)
+		}
 	}
 	if !keep(n.Guard(ctx, true)) {
 		return errors.Join(errs...)
