@@ -684,6 +684,7 @@ func (c *Controller) heartbeat() Heartbeat {
 		Maint: c.st.Maintenance, MaintVer: c.st.MaintVer,
 		GTPCRestart: c.data.restart,
 		Watchdog:    &wd, Stall: c.maxStall.Seconds(), Doing: c.doingLocked(),
+		Mode: c.cfg.Mode,
 	}
 }
 
@@ -755,6 +756,7 @@ func (c *Controller) Status() Status {
 		pv.Role, pv.Term, pv.DataTerm, pv.Maint, pv.Unseeded = h.Role, h.Term, h.DataTerm, h.Maint, h.Unseeded
 		pv.Attached, pv.Eligible, pv.CaughtUp, pv.Released = h.Attached, h.Eligible, h.CaughtUp, h.Released
 		pv.IdentityOK = c.ident != "" && h.Identity == c.ident
+		pv.Mode = h.Mode
 		pv.Position, pv.Health = h.Position, h.Health
 		pv.Upstream, pv.TransitBFD, pv.NeedReseed = h.Upstream, h.TransitBFD, h.NeedReseed
 		pv.Watchdog, pv.MaxStall, pv.Doing = h.Watchdog, h.Stall, h.Doing

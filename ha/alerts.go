@@ -153,6 +153,8 @@ func (c *Controller) alertsLocked(now time.Time) {
 	c.standLocked("clock", c.hd.chronyOK && !c.hd.chrony, "warning", "the clock is not synchronised")
 	c.standLocked("identity", c.peer.heard && hb.Identity != "" && c.ident != "" && hb.Identity != c.ident, "critical",
 		"the pair identity differs from the peer's (floating set, upstream router or router IDs): neither promotes over the other")
+	c.standLocked("pair-mode", c.peer.heard && hb.Mode != c.cfg.Mode, "warning", fmt.Sprintf("the nodes run different pair modes (this node %s, the peer %s): a mode switch is under way",
+		modeName(c.cfg.Mode), modeName(hb.Mode)))
 	c.standLocked("bad-peer", c.peerBadLocked(now), "critical", c.badPeerTextLocked(now))
 	if c.role == RoleActive && !c.ownCostBadSince.IsZero() {
 		level := "warning"
@@ -187,4 +189,12 @@ func (c *Controller) alertListLocked() []Alert {
 		return nil
 	}
 	return out
+}
+
+// modeName words a pair mode for an alert.
+func modeName(m string) string {
+	if m == "" {
+		return "active-standby"
+	}
+	return m
 }

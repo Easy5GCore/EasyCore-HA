@@ -64,6 +64,13 @@ type Routing struct {
 	Floating []netip.Addr
 	// Local are the floating addresses present on this node's interfaces.
 	Local []netip.Addr
+	// IdentityExtra are addresses the pair identity covers besides
+	// Floating, though the controller does not hold them. An ePDG in
+	// dual-active names its bucket 0 here: the service address that is
+	// floating in active-standby, so a node in each mode has the same
+	// identity while a pair changes mode. Empty for every other product
+	// (the identity hash is then exactly the floating set's).
+	IdentityExtra []netip.Addr
 	// DR is the designated router's router ID on the transit network
 	// (zero: none or unknown).
 	DR netip.Addr
@@ -308,8 +315,11 @@ type PeerView struct {
 	CaughtUp   bool      `json:"caught_up"`
 	Released   bool      `json:"released"`
 	IdentityOK bool      `json:"identity_ok"` // its identity hash equals this node's
-	Position   Position  `json:"position"`
-	Health     Health    `json:"health"`
+	// Mode is the peer's pair mode as its heartbeat says (Config.Mode;
+	// empty: the classic active/standby, or a peer that sends none).
+	Mode     string   `json:"mode,omitempty"`
+	Position Position `json:"position"`
+	Health   Health   `json:"health"`
 	// Upstream and TransitBFD are the peer's node.yaml settings as it
 	// reports them (empty Upstream: not reported, an older peer).
 	Upstream   string `json:"upstream,omitempty"`

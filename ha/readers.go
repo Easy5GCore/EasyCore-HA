@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"time"
 )
 
@@ -125,7 +126,7 @@ func (c *Controller) readRouting(ctx context.Context) {
 	if c.isB {
 		ridA, ridB = ridB, ridA
 	}
-	c.ident = IdentityHash(r.Floating, c.cfg.Upstream, ridA, ridB)
+	c.ident = IdentityHash(append(slices.Clone(r.Floating), r.IdentityExtra...), c.cfg.Upstream, ridA, ridB)
 }
 
 // readHealth takes one health reading: units and invariants, the write
