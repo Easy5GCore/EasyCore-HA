@@ -285,6 +285,11 @@ func (m *Manager) mayAdopt(i int, v *view) (bool, string) {
 	if !released && !bt.releasedAt.IsZero() && now.Sub(bt.releasedAt) < releaseHold && !gone {
 		return false, "" // this node gave it to the peer just now
 	}
+	if i == 0 {
+		if decided, ok, why := m.zeroAdopt(v); decided {
+			return ok, why
+		}
+	}
 	if !released && (bt.noHolderSince.IsZero() || now.Sub(bt.noHolderSince) < bucketConfirm) {
 		return false, ""
 	}
@@ -321,13 +326,16 @@ func (m *Manager) notTakingGrace(i int) time.Duration {
 
 // adoptions adopts every bucket the rules give this node, in one step.
 func (m *Manager) adoptions(ctx context.Context, v *view) {
-	if !v.known || !m.taking(v) || !m.settled(v.now) {
+	if !v.known || !m.taking(v) {
 		return
 	}
+	// Rule M's bucket 0 needs no settling: the control role's arbitration
+	// already decided which node takes it (mode.go).
+	settled := m.settled(v.now)
 	var take []int
 	why := map[int]string{}
 	for i := range m.addrs {
-		if m.t.b[i].held {
+		if m.t.b[i].held || (!settled && (i != 0 || !m.zeroFollows())) {
 			continue
 		}
 		if ok, w := m.mayAdopt(i, v); ok {

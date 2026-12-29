@@ -1,6 +1,7 @@
-# The dual-active override of the ePDG's compose file: use it as the second
-# -f file (EPDG_COMPOSE_HA) in place of compose.ha.yml. Service names must
-# match your compose.yml: "aaa" and "epdg" here.
+# The dual-active override of the ePDG's compose file: epdg-serve.service's
+# second -f file (EPDG_COMPOSE_AA). epdg-aaa.service keeps compose.ha.yml
+# (EPDG_COMPOSE_HA) in both modes: its aaa is the same as here. Service names
+# must match your compose.yml: "aaa" and "epdg" here.
 #
 # - restart "no": the units own the restart policy, not Docker.
 # - aaa (the control role, active/standby) stays in epdgha.slice, which the

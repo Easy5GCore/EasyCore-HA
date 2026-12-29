@@ -10,7 +10,7 @@
 //	easycore-ha init -node a|b ...                            write the node identity and the pair key
 //	easycore-ha switchover-key [-key FILE]                    print the key of the signed remote switchover
 //	easycore-ha check [-config FILE] [-node FILE]             validate, change nothing
-//	easycore-ha buckets [events|reload] [-json]               dual-active: the buckets (buckets.go)
+//	easycore-ha buckets [events|reload|retire] [-json]        dual-active: the buckets (buckets.go)
 //	easycore-ha bucket move|drain|undrain|handback|rebalance  dual-active: operator commands
 //	easycore-ha serve restart -node a|b|both [-force]         dual-active: drained restart of the ePDG
 //	easycore-ha version
@@ -56,7 +56,7 @@ commands:
   init         write this node's identity and the pair key
   switchover-key  print the key the packet core signs a remote switchover with
   check        validate the configuration and show what it would manage
-  buckets      dual-active: the buckets, who holds them and why (-json); events, reload
+  buckets      dual-active: the buckets, who holds them and why (-json); events, reload, retire
   bucket       dual-active: move -addr A -to a|b, drain -node N, undrain -node N, handback, rebalance
   serve        dual-active: restart -node a|b|both (drained: the buckets move first)
   version      print the version

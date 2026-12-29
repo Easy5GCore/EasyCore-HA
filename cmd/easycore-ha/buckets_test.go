@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -220,5 +221,87 @@ func TestRoleCarriesTheBuckets(t *testing.T) {
 	})
 	if got.Mode != epdg.ModeDualActive || len(got.Buckets) != 1 || got.Buckets[0].Holder != "a" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// tableRunner answers nft like a host with or without the bucket guard.
+type tableRunner struct {
+	table bool
+	ran   []string
+}
+
+func (r *tableRunner) Run(_ context.Context, name string, args ...string) (string, error) {
+	r.ran = append(r.ran, name+" "+strings.Join(args, " "))
+	if len(args) > 0 && args[0] == "list" && !r.table {
+		return "", errors.New("No such file or directory")
+	}
+	return "", nil
+}
+
+// buckets retire goes to the manager while one runs (a dual-active
+// configuration, or the socket still there after the kit rendered
+// active-standby); with none it removes a leftover guard and accepts.
+func TestBucketsRetire(t *testing.T) {
+	f := &fakeBuckets{res: epdg.Result{Accepted: true, Moved: []string{"198.51.100.40"}, SkippedCalls: []string{}}}
+	withBuckets(t, f)
+	sock := false
+	oldSock, oldRun := socketPresent, retireRunner
+	socketPresent = func(string) bool { return sock }
+	t.Cleanup(func() { socketPresent, retireRunner = oldSock, oldRun })
+
+	dual := writeCfg(t, dualYAML)
+	if code, out, errs := run(t, "", "buckets", "retire", "-force", "-config", dual); code != 0 || len(f.got) != 1 ||
+		f.got[0] != (epdg.Command{Kind: "retire", Force: true}) || !strings.Contains(out, "Retire: Accepted") {
+		t.Fatalf("%d %v %s %s", code, f.got, out, errs)
+	}
+	f.res = epdg.Result{Reason: "this node holds the control role: Make Active to the peer first", Moved: []string{}, SkippedCalls: []string{}}
+	if code, out, _ := run(t, "", "buckets", "retire", "-json", "-config", dual); code != 1 || !strings.Contains(out, `"accepted": false`) {
+		t.Fatalf("a refusal: %d %s", code, out)
+	}
+
+	as := writeCfg(t, checkYAML)
+	sock = true
+	f.got = nil
+	if code, _, _ := run(t, "", "buckets", "retire", "-config", as); code != 1 || len(f.got) != 1 {
+		t.Fatalf("socket present: %d %v", code, f.got)
+	}
+	sock = false
+	f.got = nil
+	for _, c := range []struct {
+		table bool
+		want  string
+	}{{false, "nothing to retire"}, {true, "removed the leftover bucket guard"}} {
+		r := &tableRunner{table: c.table}
+		retireRunner = r
+		code, out, errs := run(t, "", "buckets", "retire", "-json", "-config", as)
+		var res epdg.Result
+		if code != 0 || json.Unmarshal([]byte(out), &res) != nil || !res.Accepted || !strings.Contains(res.Reason, c.want) || len(f.got) > 0 {
+			t.Fatalf("table %v: %d %s %s", c.table, code, out, errs)
+		}
+		if c.table && r.ran[len(r.ran)-1] != "nft delete table inet easycore_epdg_buckets" {
+			t.Fatalf("%v", r.ran)
+		}
+	}
+}
+
+// The controller's control view and pair mode come from its status.
+func TestControlViewAndPairMode(t *testing.T) {
+	now := time.Now()
+	v := controlView(func() ha.Status {
+		var st ha.Status
+		st.Role = ha.RoleActive
+		st.Peer.SeenMgmt = now
+		st.Peer.Mode = epdg.ModeDualActive
+		st.Peer.Released = true
+		return st
+	})()
+	if v != (epdg.ControlView{Active: true, PeerHeard: true, PeerMode: epdg.ModeDualActive, PeerReleased: true}) {
+		t.Fatalf("%+v", v)
+	}
+	if v := controlView(func() ha.Status { return ha.Status{Role: ha.RoleStandby} })(); v != (epdg.ControlView{}) {
+		t.Fatalf("%+v", v)
+	}
+	if pairMode(epdg.Config{}) != "" || pairMode(epdg.Config{Mode: epdg.ModeDualActive}) != epdg.ModeDualActive {
+		t.Fatal("pair mode")
 	}
 }

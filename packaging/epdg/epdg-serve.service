@@ -11,15 +11,20 @@ Requires=docker.service
 After=docker.service network-online.target
 
 [Service]
-# Foreground: the unit's state is the container's. EPDG_COMPOSE_HA is
-# compose.aa.yml in dual-active: the container lives in epdgserve.slice, never
-# in epdgha.slice (the control role's kill).
+# Foreground: the unit's state is the container's. Always compose.aa.yml
+# (EPDG_COMPOSE_AA), never EPDG_COMPOSE_HA: the container lives in
+# epdgserve.slice, out of the control role's kill (epdgha.slice). The
+# environment file is the same in both pair modes and the file sync copies it
+# from the active node, so an active-standby active node must not decide
+# which override this unit uses while its peer runs dual-active (the mode
+# switch). The default below holds for an environment file without the line.
 Type=simple
+Environment=EPDG_COMPOSE_AA=/opt/epdg/compose.aa.yml
 EnvironmentFile=/etc/default/easycore-epdg
-ExecStart=/usr/bin/docker compose -p ${EPDG_PROJECT} -f ${EPDG_COMPOSE} -f ${EPDG_COMPOSE_HA} up --no-deps epdg
+ExecStart=/usr/bin/docker compose -p ${EPDG_PROJECT} -f ${EPDG_COMPOSE} -f ${EPDG_COMPOSE_AA} up --no-deps epdg
 # The manager stops the unit only with no bucket held (a drained restart,
 # serving down, a host shutdown): its SIGTERM releases what is left.
-ExecStop=/usr/bin/docker compose -p ${EPDG_PROJECT} -f ${EPDG_COMPOSE} -f ${EPDG_COMPOSE_HA} stop -t 15 epdg
+ExecStop=/usr/bin/docker compose -p ${EPDG_PROJECT} -f ${EPDG_COMPOSE} -f ${EPDG_COMPOSE_AA} stop -t 15 epdg
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=30

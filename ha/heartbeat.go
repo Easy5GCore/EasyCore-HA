@@ -64,6 +64,10 @@ type Heartbeat struct {
 	HealthDemoted bool `json:"health_demoted,omitempty"`
 	// Identity is the sender's identity hash (identity.go).
 	Identity string `json:"identity"`
+	// Mode is the sender's pair mode (Config.Mode): absent for the
+	// classic active/standby, so such a heartbeat is byte for byte an
+	// older version's.
+	Mode string `json:"mode,omitempty"`
 	// NeedReseed: an open re-seed request; Reseeded: the peer's request
 	// this node (as the active) last fulfilled.
 	NeedReseed uint64 `json:"need_reseed,omitempty"`

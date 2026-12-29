@@ -68,6 +68,16 @@ type BucketsStatus struct {
 	HoldDownUntil map[string]time.Time     `json:"hold_down_until"`
 	Channel       ChannelStatus            `json:"channel"`
 	Alerts        []string                 `json:"alerts"`
+	// The mixed pair (a mode switch under way): the peer's pair mode as
+	// its control role's heartbeat said last ("" not heard, else
+	// active-standby or dual-active), whether this node's control role is
+	// active, and whether bucket 0 follows the control role now (the peer
+	// is not known to be dual-active). Retired: buckets retire ran, the
+	// manager is idle until the controller restarts.
+	PeerMode       string `json:"peer_mode"`
+	ControlActive  bool   `json:"control_active"`
+	Bucket0Follows bool   `json:"bucket0_follows_control"`
+	Retired        bool   `json:"retired"`
 }
 
 // Balance is the pair's split of the sessions against the weights, in
@@ -213,6 +223,16 @@ func (m *Manager) publish(v *view) {
 	}
 	m.shares(&own, &pst)
 	st.Serving[self], st.Serving[peer] = own, pst
+	if cv, ok := m.controlView(); ok {
+		st.ControlActive, st.Bucket0Follows = cv.Active, m.zeroFollows()
+		if cv.PeerHeard {
+			st.PeerMode = ModeActiveStandby
+			if cv.PeerMode == ModeDualActive {
+				st.PeerMode = ModeDualActive
+			}
+		}
+	}
+	st.Retired = m.t.retired
 	st.Balance = balanceOf(map[string]ServingStatus{self: own, peer: pst})
 	w := m.b.Weight()
 	moves := m.recentMoves(now)

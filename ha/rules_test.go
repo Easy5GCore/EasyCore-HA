@@ -120,6 +120,20 @@ func TestReleaseStaleStubPromotesFast(t *testing.T) {
 	}
 }
 
+// A Released from before a term this node served is stale (this node took
+// over, then gave the service back before the peer heard of the takeover):
+// no trigger, the stale stub keeps holding; the peer's release of a newer
+// term still promotes at once.
+func TestStaleReleaseIgnored(t *testing.T) {
+	r := newRig(t, withState(persisted{Term: 2, PeerTerm: 1, ServedTerm: 2, DataTerm: 2, ReleasedAt: 2}))
+	r.peerW(func(n *wnode) { n.cost = FloatingCost(1) })
+	r.run(5*time.Second, r.beats(releasedPeer(1)))
+	r.wantRole(RoleStandby)
+	if !r.until(3*time.Second, r.beats(releasedPeer(3)), isActive(r)) {
+		r.wantRole(RoleActive)
+	}
+}
+
 // Without the Released flag the full X holds: a stub keeps the standby from
 // promoting on a lost-hold peer; once the stub is gone it promotes.
 func TestNoReleaseKeepsFullX(t *testing.T) {

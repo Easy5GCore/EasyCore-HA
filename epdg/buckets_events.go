@@ -143,7 +143,7 @@ func moveEventReason(r string) (string, bool) {
 	switch r {
 	case reasonForce:
 		return "operator", true
-	case reasonOperator, reasonHandback, reasonDrain, reasonRestart, reasonRebalance:
+	case reasonOperator, reasonHandback, reasonDrain, reasonRestart, reasonRebalance, reasonControl, reasonRetire:
 		return r, false
 	}
 	return r, false

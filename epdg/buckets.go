@@ -52,6 +52,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Easy5GCore/EasyCore-HA/ha"
@@ -159,6 +160,16 @@ type Manager struct {
 	audit    func(map[string]any)
 	load     func() (Config, error)
 	events   *eventRing
+	control  func() ControlView
+
+	// ctl is the tick's control view (ctlKnown: WithControl gave one).
+	ctlMu    sync.Mutex
+	ctl      ControlView
+	ctlKnown bool
+	// giveUp: the control role is being given up (rule M: bucket 0 goes).
+	giveUp atomic.Bool
+	// tickLock is held by a tick, and by the control release hook.
+	tickLock chan struct{}
 
 	inMu sync.Mutex
 	in   inbox
@@ -246,6 +257,7 @@ func NewManager(node hanode.Node, cfg Config, opts ...BucketOption) *Manager {
 	}
 	m.t = newTickState(len(m.addrs))
 	m.in.kick = make(chan struct{}, 1)
+	m.tickLock = make(chan struct{}, 1)
 	return m
 }
 
@@ -282,6 +294,8 @@ func (m *Manager) wake() {
 // shutdown: only when the host is shutting down (not when the controller
 // alone stops or restarts), every held bucket is signalled Released.
 func (m *Manager) shutdown() {
+	m.tickLock <- struct{}{}
+	defer func() { <-m.tickLock }()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	out, _ := m.run.Run(ctx, "systemctl", "is-system-running")
@@ -299,20 +313,33 @@ func (m *Manager) shutdown() {
 // Tick is one pass of the manager (exported for the simulated pair of the
 // tests): read, decide, act, tell the peer, publish.
 func (m *Manager) Tick(ctx context.Context) {
+	m.tickLock <- struct{}{}
+	defer func() { <-m.tickLock }()
 	ctx, cancel := context.WithTimeout(ctx, tickBudget)
 	defer cancel()
+	m.readControl()
 	if !m.t.inited {
 		m.initFromHost(ctx)
 	}
-	now := m.now()
 	in := m.takeInbox()
+	if m.t.retired {
+		m.retiredTick(ctx, in)
+		return
+	}
+	now := m.now()
 	m.notePeer(in, now)
+	m.zeroStep(ctx)
 	v := m.observe(ctx, now)
 	m.track(v)
 	m.servingStep(ctx, v)
 	m.trackTaking(v)
 	m.answerRequests(v, in)
 	m.answerCommands(ctx, v, in)
+	if m.t.retired {
+		m.sendState(now)
+		m.publish(v)
+		return
+	}
 	m.jobStep(ctx, v)
 	m.conflicts(ctx, v)
 	m.adoptions(ctx, v)

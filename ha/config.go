@@ -234,6 +234,11 @@ type Config struct {
 	// non-nil map turns the feature off).
 	RestartCounterDir   string
 	RestartCounterFiles map[string]string
+	// Mode is the product's pair mode, told to the peer in every heartbeat
+	// and shown in its status ("" for the classic active/standby; an ePDG
+	// pair can run "dual-active"). The controller decides nothing on it:
+	// the product's network part reads the peer's (Status().Peer.Mode).
+	Mode string
 }
 
 // KeySize is the length of the pair key.

@@ -235,7 +235,7 @@ func (m *Manager) adopt(ctx context.Context, v *view, idx []int, why map[int]str
 // peerMoveReasons are the Released reasons of a move the peer ran (its own
 // bucket_move event records it); any other adoption of a bucket the peer
 // held is a failover.
-var peerMoveReasons = []string{reasonHandback, reasonOperator, reasonForce, reasonDrain, reasonRestart, reasonRebalance}
+var peerMoveReasons = []string{reasonHandback, reasonOperator, reasonForce, reasonDrain, reasonRestart, reasonRebalance, reasonControl, reasonRetire}
 
 // adoptEvents records an adoption: bucket_adopt with the reason the feed
 // knows it by (failover with the node it came from, the move reason of a
@@ -251,6 +251,11 @@ func (m *Manager) adoptEvents(i int, term uint64, why string, now time.Time) {
 			e.Reason, _ = moveEventReason(r)
 			e.From, failover = string(m.peerID()), false
 		}
+	}
+	if why == whyControl {
+		// From an active-standby peer's control role: its takeover, not a
+		// failover of a bucket.
+		e.Reason, failover = reasonControl, false
 	}
 	if failover {
 		e.Reason, e.From = "failover", string(m.peerID())

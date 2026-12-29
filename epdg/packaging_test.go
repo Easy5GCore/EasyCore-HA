@@ -89,13 +89,19 @@ func TestUnitsMatchTheProduct(t *testing.T) {
 	// marker, never the active target's), and its container is out of the
 	// control role's kill.
 	u := read("epdg-serve.service")
-	for _, w := range []string{"ConditionPathExists=/run/epdg/ha/serving", "Type=simple", "Restart=on-failure", "EnvironmentFile=/etc/default/easycore-epdg",
-		"up --no-deps epdg", "stop -t 15 epdg", "After=docker.service network-online.target"} {
+	for _, w := range []string{"ConditionPathExists=/run/epdg/ha/serving", "Type=simple", "Restart=on-failure",
+		"Environment=EPDG_COMPOSE_AA=/opt/epdg/compose.aa.yml\nEnvironmentFile=/etc/default/easycore-epdg",
+		"-f ${EPDG_COMPOSE_AA} up --no-deps epdg", "-f ${EPDG_COMPOSE_AA} stop -t 15 epdg", "After=docker.service network-online.target"} {
 		if !strings.Contains(u, w) {
 			t.Errorf("epdg-serve.service lacks %q", w)
 		}
 	}
-	for _, w := range []string{"PartOf=", "/run/epdg/ha/active", "[Install]", "WantedBy="} {
+	// The environment file is the same in both modes (the file sync copies
+	// it between nodes that may run different modes during a switch).
+	if env := read("easycore-epdg.env.example"); !strings.Contains(env, "EPDG_COMPOSE_HA=/opt/epdg/compose.ha.yml\nEPDG_COMPOSE_AA=/opt/epdg/compose.aa.yml") {
+		t.Error("the environment file lacks one of the overrides")
+	}
+	for _, w := range []string{"PartOf=", "/run/epdg/ha/active", "[Install]", "WantedBy=", "EPDG_COMPOSE_HA"} {
 		if strings.Contains(stripComments(u), w) {
 			t.Errorf("epdg-serve.service has %q", w)
 		}
