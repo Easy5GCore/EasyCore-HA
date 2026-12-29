@@ -343,7 +343,13 @@ func (c *Controller) triggerLocked(now time.Time) (string, bool) {
 	alive, bad := c.peerAliveLocked(now), c.peerBadLocked(now)
 	lost := c.peerLostLocked(now)
 	hb := c.peer.hb
-	if alive && !bad && hb.Released && !holding(hb.Role) {
+	// A Released from a term older than one this node knows was served is
+	// stale: the peer released, a newer term served, and the peer has not
+	// heard of it yet (this node took over and is giving the service back
+	// within a heartbeat). Taking it as a trigger would undo that switchover
+	// back; the peer takes over on this node's own Released instead, and the
+	// rules below still cover a peer that does not.
+	if alive && !bad && hb.Released && !holding(hb.Role) && hb.Term >= c.st.ServedTerm {
 		return "gone: the peer released the service", true
 	}
 	if alive && !bad && hb.LostHold && !holding(hb.Role) {
