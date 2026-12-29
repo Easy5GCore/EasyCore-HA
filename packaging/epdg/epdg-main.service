@@ -15,6 +15,10 @@ ExecStart=/usr/bin/docker compose -p ${EPDG_PROJECT} -f ${EPDG_COMPOSE} -f ${EPD
 # a process of the slice lives (that SIGTERM would release sessions the peer
 # owns by then).
 ExecStop=/usr/bin/docker compose -p ${EPDG_PROJECT} -f ${EPDG_COMPOSE} -f ${EPDG_COMPOSE_HA} stop -t 15 epdg
+# `docker compose up` (attached) exits 130 when its container stops, on ExecStop
+# or the controller's release: that is a stop, not a failure. Without this the
+# unit is left "failed" on every standby and health checks refuse the node.
+SuccessExitStatus=130 143
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=30
