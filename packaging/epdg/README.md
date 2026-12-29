@@ -15,13 +15,13 @@ its network part and `filedata` as its data part). All addresses below are docum
 | `epdg-ha-active.target` | Pulls in the two services. `ConditionPathExists=/run/epdg/ha/active`: nothing starts on a node that is not active. | `/etc/systemd/system/` |
 | `epdgha.slice` | The cgroup every container lives in. The kill works on it. | `/etc/systemd/system/` |
 | `epdg-aaa.service`, `epdg-main.service` | One compose service each, in the foreground (`docker compose up --no-deps`: a container whose settings changed is re-created, so none outlives a change of restart policy or slice), `Restart=on-failure`, wanted only by the target. `ExecStop` is `docker compose stop -t 15`, used by a release. | `/etc/systemd/system/` |
-| `easycore-epdg.env.example` | `EPDG_PROJECT`, `EPDG_COMPOSE`, `EPDG_COMPOSE_HA`, read by the two services. | `/etc/default/easycore-epdg` |
+| `easycore-epdg.env.example` | `EPDG_PROJECT`, `EPDG_COMPOSE`, `EPDG_COMPOSE_HA` and `EPDG_COMPOSE_AA`, read by the services. The same file in both pair modes. | `/etc/default/easycore-epdg` |
 | `compose.ha.yml` | The compose override: `restart: "no"`, `cgroup_parent: epdgha.slice`, and the state directory mounted read-write for the restart counter. | next to your `compose.yml` |
 | `epdg.yaml.example` | The controller's configuration (the same on both nodes). | `/etc/epdg/ha/epdg.yaml` |
 | `epdg.aa.yaml.example` | The same in dual-active (below). | `/etc/epdg/ha/epdg.yaml` |
 | `epdg-serve.service` | Dual-active only: the serving ePDG on both nodes. `ConditionPathExists=/run/epdg/ha/serving`, not part of the active target, no `[Install]`: only the bucket manager starts and stops it. | `/etc/systemd/system/` |
 | `epdgserve.slice` | Dual-active only: the serving container's cgroup, apart from `epdgha.slice` (the control role's kill never reaches it). | `/etc/systemd/system/` |
-| `compose.aa.yml` | Dual-active only: the override in place of `compose.ha.yml` (`aaa` in `epdgha.slice`, `epdg` in `epdgserve.slice` with `depends_on: !reset []`). | next to your `compose.yml` |
+| `compose.aa.yml` | Dual-active only: the serving unit's override (`EPDG_COMPOSE_AA`: `epdg` in `epdgserve.slice` with `depends_on: !reset []`; its `aaa` is the same as in `compose.ha.yml`, which `epdg-aaa.service` keeps). | next to your `compose.yml` |
 
 Enable `easycore-ha.service` and nothing else. The controller starts the target and then each configured unit by
 name, in order, so `systemctl enable epdg-aaa.service epdg-main.service` (their `[Install]` is
@@ -236,10 +236,11 @@ table and the bucket costs.
   sync): the node's buckets move to the peer call-free (calls are waited for up to `drain_wait`), `epdg-serve` restarts,
   and once it serves again the peer hands its preferred buckets back. It is refused while the peer does not take
   buckets (unless `-force`, or the node holds nothing); with both nodes due, node a goes first, never both at once.
-- **The control role is separate.** A switchover, release, kill or promotion of the AAA never touches a bucket, the
-  serving unit or the bucket costs; stopping or restarting `easycore-ha` changes nothing either (the node keeps serving
-  what it holds, and the manager picks it up again from the host at start). Only a host shutdown has the manager
-  signal its buckets Released first, so the peer adopts them as soon as FRR withdraws the stubs.
+- **The control role is separate** while both nodes run dual-active: a switchover, release, kill or promotion of the
+  AAA never touches a bucket, the serving unit or the bucket costs; stopping or restarting `easycore-ha` changes
+  nothing either (the node keeps serving what it holds, and the manager picks it up again from the host at start).
+  Only a host shutdown has the manager signal its buckets Released first, so the peer adopts them as soon as FRR
+  withdraws the stubs. While the peer runs active-standby (a mode switch, below), bucket 0 follows the control role.
 
 ### Invariants
 
@@ -288,6 +289,7 @@ easycore-ha bucket undrain -node a|b [-json]
 easycore-ha bucket handback [-json]                         hand the preferred buckets back now (call-free)
 easycore-ha bucket rebalance [-json]                        the same, named rebalance in the feed
 easycore-ha serve restart -node a|b|both [-force] [-json]   drained restart of the serving ePDG
+easycore-ha buckets retire [-force] [-json]                 this node leaves dual-active (a mode switch, below)
 ```
 
 Either node takes every command and forwards it to the node it belongs to; the commands talk to the manager over
@@ -298,17 +300,72 @@ role (`/ha/role`) carries `mode` and, in dual-active, `buckets` (address, holder
 The event feed is a ring of the last 10000 events in memory, per run of the manager: `boot_id` changes when the
 controller restarts, and a reader then starts again from 0. `next` is the sequence to pass as `-after` next time.
 Types: `bucket_adopt` (`reason` failover with `from`, a move's reason with `from`, or start), `bucket_release`,
-`bucket_move` (`from`, `to`, `reason` handback, operator, drain, failover, restart or rebalance, `released` and
-`skipped_calls` on the first bucket of a move, `duration_ms`), `conflict`, `pinned` and `weight_change`. The mover
+`bucket_move` (`from`, `to`, `reason` handback, operator, drain, failover, restart, rebalance, control or retire,
+`released` and `skipped_calls` on the first bucket of a move, `duration_ms`), `conflict`, `pinned` and `weight_change`. The mover
 records a move once the new holder announces the bucket; a failover is recorded by the node that adopted.
 
 ### Installing
 
 Both nodes: `epdg-serve.service` and `epdgserve.slice` in `/etc/systemd/system/` (never enabled), `compose.aa.yml` as
-`EPDG_COMPOSE_HA`, `epdg-main.service` disabled, one dummy link and networkd file per bucket (`swu<i>`,
+`EPDG_COMPOSE_AA` (`EPDG_COMPOSE_HA` stays `compose.ha.yml`), `epdg-main.service` disabled, one dummy link and networkd file per bucket (`swu<i>`,
 `10-swu<i>.network`, no address, passive in OSPF). In the ePDG's own configuration S2b and SWm use the node's own
 addresses, not a floating one (the AAA must accept SWm from both nodes). The bucket routes carry no source: each reply
 leaves from the bucket the phone came to (the EasyCore-ePDG kit also adds policy rules `From=<bucket>/32` for them).
+
+### Switching the mode
+
+A pair switches between active-standby and dual-active one node at a time, with the phones attached. What makes that
+safe while the two nodes run different modes:
+
+- **One identity in both modes.** The identity hash covers the floating addresses and, in dual-active, bucket 0 (which
+  must be the active-standby service address, `EPDG_IP`): {AAA, `EPDG_IP`, extras} either way, so a dual-active node
+  pairs with an active-standby one and Make Active works between them. Every other product's identity is unchanged.
+- **The mode in the heartbeat.** Each node sends its mode (`mode`, left out in active-standby, so an active-standby
+  heartbeat is byte for byte the old one); the controller shows it as `peer.mode` and raises a `pair-mode` warning
+  while the two differ.
+- **Bucket 0 follows the control role** while the peer is not known to run dual-active: only the control role's
+  active node adopts it (at once when the peer said Released, else after 3 s with no holder), the other drops it.
+  A release of the control role (Make Active) drops bucket 0 before the controller signals Released, so the
+  active-standby peer that takes over on that signal never announces `EPDG_IP` beside it; a kill gives it up on the
+  next tick and the peer waits for the stub to go, as on any kill. A peer not heard yet counts as active-standby for
+  adopting and as unknown for dropping: a controller restart keeps what the node holds. The other buckets keep their
+  rules (an active-standby peer takes none, so the dual-active node adopts them). `buckets -json` shows `peer_mode`,
+  `control_active` and `bucket0_follows_control`.
+- **`buckets retire`** is how a node leaves dual-active: refused on the control role's active node (Make Active to
+  the peer first) and with calls on its buckets unless `-force`. It releases every bucket it holds (the tunnels first,
+  signalled), stops serving (marker, `epdg-serve`), deletes the bucket guard table and the bucket routes, and leaves
+  the manager idle (`retired`) until the controller restarts in the new mode. On a node with no manager it deletes a
+  leftover guard table and accepts. An active-standby controller also deletes a leftover guard table at start (it
+  would drop `EPDG_IP`, a bucket address).
+- **The environment file is the same in both modes** (`EPDG_COMPOSE_HA` and `EPDG_COMPOSE_AA` both set): the file sync
+  copies it from the active node to a peer that may run the other mode.
+
+The order, with S the control role's standby and X its active node. Each mode change is the kit's
+`POST /api/v1/ha/mode` (render, then restart the controller); every step waits for its check.
+
+To dual-active (prerequisites: the ePDG's S2b and SWm on each node's own addresses; this controller and kit on both
+nodes; the environment file with both overrides, `compose.aa.yml`, `epdg-serve.service` and `epdgserve.slice` on both):
+
+1. S to dual-active. Check on S: standby, eligible, `peer.identity_ok`; buckets serving ready, `peer_mode`
+   active-standby, `bucket0_follows_control` true, bucket 0 not held. On X: `peer.mode` dual-active.
+2. Make Active from X to S. Check: S active and announcing `EPDG_IP` (bucket 0) and the AAA; X standby.
+3. X to dual-active. Check: both `peer_mode` dual-active, `bucket0_follows_control` false; X taking, eligible,
+   `peer.identity_ok`.
+4. The core gives the phones the bucket list; `bucket handback`. Check: the preferred layout.
+
+Back to active-standby (X the control role's active node, S its standby):
+
+1. The core gives the phones `EPDG_IP` only; wait for the DNS TTL.
+2. `bucket drain -node S`. Check: S holds nothing.
+3. On S: `buckets retire`, then S to active-standby. Check on S: standby, eligible, `peer.identity_ok`, `peer.mode`
+   dual-active. On X: `peer_mode` active-standby, `bucket0_follows_control` true.
+4. Make Active from X to S. Check: S active and announcing `EPDG_IP` and the AAA; X holds no bucket 0.
+5. On X: `buckets retire`, then X to active-standby. Check: X standby, eligible, `peer.identity_ok`; every phone on S.
+
+A rollback: after step 1 of the way to dual-active, retire S and render it active-standby again; after step 2, Make
+Active back to X, then the same; after step 3, the way back. While the pair is mixed, the dual-active node serves
+`EPDG_IP` only while its serving ePDG is up: a serving failure there leaves the address down until the unit is back
+(or the control role moves).
 
 ## Testing a pair
 
