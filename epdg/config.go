@@ -111,6 +111,10 @@ type Cleanup struct {
 type Sync struct {
 	Paths []string `yaml:"paths"`
 	Trees []string `yaml:"trees"`
+	// ReleaseFile, when set, holds the release of the stack this node runs
+	// (the kit writes it at each install): the standby copies nothing while
+	// the active's names another (a rolling upgrade half done).
+	ReleaseFile string `yaml:"release_file"`
 }
 
 // Listener is a parsed Unit.Listen entry.
@@ -269,6 +273,9 @@ func (c Config) Validate() error {
 		if !filepath.IsAbs(p) || filepath.Clean(p) != p {
 			bad("sync: %q is not a clean absolute path", p)
 		}
+	}
+	if f := c.Sync.ReleaseFile; f != "" && (!filepath.IsAbs(f) || filepath.Clean(f) != f) {
+		bad("sync.release_file %q is not a clean absolute path", f)
 	}
 	if len(c.Sync.Paths)+len(c.Sync.Trees) == 0 {
 		bad("sync: at least one path or tree is required")

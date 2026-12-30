@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -99,7 +100,8 @@ func cmdRun(ctx context.Context, args []string, stderr io.Writer) error {
 		}
 		return nil
 	}
-	data, err := filedata.New(filedata.Config{Node: node, Key: key, Paths: cfg.Sync.Paths, Trees: cfg.Sync.Trees, Log: log, OnChange: onFilesChanged})
+	data, err := filedata.New(filedata.Config{Node: node, Key: key, Paths: cfg.Sync.Paths, Trees: cfg.Sync.Trees, Log: log, OnChange: onFilesChanged,
+		Release: releaseReader(cfg.Sync.ReleaseFile)})
 	if err != nil {
 		return err
 	}
@@ -135,4 +137,19 @@ func cmdRun(ctx context.Context, args []string, stderr io.Writer) error {
 	go serveRole(ctx, roleListen(&cfg, node), roleHandler(ctl.Status, node, cfg.Floating.Addresses, sw), log)
 	log.Info("starting the HA controller", "version", version, "node", string(node.ID), "peer", string(node.Peer.ID))
 	return ctl.Run(ctx)
+}
+
+// releaseReader reads the stack's release from f at each call ("" when f is
+// unset or unreadable); nil when f is unset, so the file sync never checks.
+func releaseReader(f string) func() string {
+	if f == "" {
+		return nil
+	}
+	return func() string {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(b))
+	}
 }

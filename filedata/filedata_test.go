@@ -38,21 +38,29 @@ type pair struct {
 	clk                             *clock
 }
 
-func newPair(t *testing.T) *pair {
+func newPair(t *testing.T) *pair { t.Helper(); return newPairWith(t, nil) }
+
+// newPairWith lets the test change both nodes' configs before they start.
+func newPairWith(t *testing.T, change func(active, standby *Config)) *pair {
 	t.Helper()
 	p := &pair{serverRoot: t.TempDir(), standbyRoot: t.TempDir(), clk: &clock{time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}}
 	p.marker = filepath.Join(t.TempDir(), "active")
 	paths, trees := []string{"/etc/default/epdg"}, []string{"/opt/epdg/config"}
+	ac := Config{Node: node(), Key: key, Paths: paths, Trees: trees, Root: p.serverRoot, Marker: p.marker}
+	sc := Config{Node: node(), Key: key, Paths: paths, Trees: trees, Root: p.standbyRoot, TrashDir: "/trash",
+		Marker: filepath.Join(t.TempDir(), "standby-marker"), Now: p.clk.now}
+	if change != nil {
+		change(&ac, &sc)
+	}
 	var err error
-	p.active, err = New(Config{Node: node(), Key: key, Paths: paths, Trees: trees, Root: p.serverRoot, Marker: p.marker})
+	p.active, err = New(ac)
 	if err != nil {
 		t.Fatal(err)
 	}
 	p.ts = httptest.NewServer(p.active.Handler())
 	t.Cleanup(p.ts.Close)
-	p.standby, err = New(Config{Node: node(), Key: key, Paths: paths, Trees: trees, Root: p.standbyRoot, TrashDir: "/trash",
-		Marker: filepath.Join(t.TempDir(), "standby-marker"), Now: p.clk.now,
-		Source: filesync.HTTPSource{Base: p.ts.URL, Token: filesync.Token(key)}})
+	sc.Source = filesync.HTTPSource{Base: p.ts.URL, Token: filesync.Token(key)}
+	p.standby, err = New(sc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,5 +271,39 @@ func TestNewValidates(t *testing.T) {
 	}
 	if _, err := New(Config{Node: node(), Key: key}); err == nil {
 		t.Error("empty allowlist accepted")
+	}
+}
+
+func TestDifferentReleasesHoldTheFilesAndStayCaughtUp(t *testing.T) {
+	activeRel, standbyRel := "r1", "r2"
+	p := newPairWith(t, func(a, s *Config) {
+		a.Release = func() string { return activeRel }
+		s.Release = func() string { return standbyRel }
+	})
+	activate(t, p)
+	write(t, p.serverRoot, "/etc/default/epdg", "IMAGE=old\n")
+	write(t, p.standbyRoot, "/etc/default/epdg", "IMAGE=new\n")
+	ctx := t.Context()
+	if err := p.standby.Follow(ctx); err != nil {
+		t.Fatalf("a held pass is no failure: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(p.standbyRoot, "/etc/default/epdg")); string(b) != "IMAGE=new\n" {
+		t.Fatalf("the upgraded standby's file was put back: %q", b)
+	}
+	if ok, err := p.standby.CaughtUp(ctx, ha.Position{}); !ok || err != nil {
+		t.Fatalf("a held standby stays eligible: %v %v", ok, err)
+	}
+	if l, ok := p.standby.Last(); !ok || !l.OK || l.Held == "" || l.Written != 0 {
+		t.Fatalf("last %+v %v", l, ok)
+	}
+	// The other node upgraded too: the passes copy again.
+	activeRel = "r2"
+	write(t, p.serverRoot, "/etc/default/epdg", "IMAGE=new\nEDIT=1\n")
+	p.clk.t = p.clk.t.Add(time.Minute)
+	if err := p.standby.Follow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := p.standby.Last(); l.Held != "" || l.Written != 1 {
+		t.Fatalf("last after both upgraded %+v", l)
 	}
 }

@@ -70,6 +70,13 @@ const TrashKeep = 30 * 24 * time.Hour
 // trash; the product alerts. Nothing of that tree was moved.
 var ErrMassDelete = errors.New("filesync: the active lists far fewer files in a tree than the standby has; nothing was deleted")
 
+// ErrReleaseDiffers means the two nodes run different releases of the
+// product (a rolling upgrade is half done): the pass copied nothing. The
+// files a release renders differ between releases, so copying them would
+// put the files the upgraded node just wrote back to the other release's.
+// The passes copy again once both nodes run the same release.
+var ErrReleaseDiffers = errors.New("filesync: the nodes run different releases; nothing is copied until they run the same one")
+
 // Entry describes one file or directory on the active node.
 type Entry struct {
 	Path   string      `json:"path"`
@@ -96,6 +103,9 @@ type Manifest struct {
 	// Trees lists the trees that exist on the active (a tree missing there
 	// is never cleaned on the standby).
 	Trees []string `json:"trees"`
+	// Release is the product release the active runs (Server.Release; empty
+	// when the active does not say).
+	Release string `json:"release,omitempty"`
 }
 
 // Source is the active node as the standby sees it.
@@ -121,6 +131,10 @@ type Syncer struct {
 	TrashDir string
 	// MaxSize bounds one file (DefaultMaxFileSize when 0).
 	MaxSize int64
+	// Release, when set, is the product release this node runs: a pass
+	// copies nothing while the active's manifest names another one
+	// (ErrReleaseDiffers). Unset: every pass copies, whatever the active runs.
+	Release func() string
 	// OnChange is called after a pass that wrote or trashed files, with
 	// their paths (a product reloads or re-renders there). Optional.
 	OnChange func(ctx context.Context, changed []string) error
@@ -139,6 +153,13 @@ type Result struct {
 	Trashed []string
 	// Refused lists trees whose deletions the guard refused.
 	Refused []string
+}
+
+func orUnknown(r string) string {
+	if r == "" {
+		return "an unknown release"
+	}
+	return strconv.Quote(r)
 }
 
 func (s *Syncer) log() *slog.Logger {
@@ -229,6 +250,11 @@ func (s *Syncer) Pass(ctx context.Context) (Result, error) {
 	}
 	if man.Version != Version {
 		return res, fmt.Errorf("filesync: the active speaks manifest version %d, this node %d", man.Version, Version)
+	}
+	if s.Release != nil {
+		if mine := s.Release(); mine != man.Release {
+			return res, fmt.Errorf("%w (the active runs %s, this node %s)", ErrReleaseDiffers, orUnknown(man.Release), orUnknown(mine))
+		}
 	}
 	al := newAllow(s.Paths, s.Trees)
 	entries := man.Entries
