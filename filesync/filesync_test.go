@@ -2,6 +2,7 @@ package filesync
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -118,5 +119,42 @@ func TestChangedBetweenManifestAndFetchWaitsForNextPass(t *testing.T) {
 	r, err := s.Pass(context.Background())
 	if err != nil || len(r.Changed) != 0 {
 		t.Fatalf("%+v %v", r, err)
+	}
+}
+
+func TestPassCopiesNothingWhileTheReleasesDiffer(t *testing.T) {
+	paths := []string{"/etc/app/a.conf"}
+	act, stby := t.TempDir(), t.TempDir()
+	actRel, stbyRel := "r1", "r2"
+	srv := httptest.NewServer(&Server{Paths: paths, Root: act, Release: func() string { return actRel }})
+	t.Cleanup(srv.Close)
+	s := &Syncer{Source: HTTPSource{Base: srv.URL}, Paths: paths, Root: stby, Release: func() string { return stbyRel }}
+	write(t, act, "/etc/app/a.conf", "old release", 0o644)
+	write(t, stby, "/etc/app/a.conf", "new release", 0o644)
+
+	// Half an upgrade: the standby keeps what its own release wrote.
+	if r, err := s.Pass(context.Background()); !errors.Is(err, ErrReleaseDiffers) || len(r.Changed) != 0 {
+		t.Fatalf("pass across releases: %+v %v", r, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(stby, "/etc/app/a.conf")); string(b) != "new release" {
+		t.Fatalf("the standby's file was replaced: %q", b)
+	}
+	// An active that does not say its release (an older controller) is another release too.
+	s2 := &Syncer{Source: HTTPSource{Base: httptest.NewServer(&Server{Paths: paths, Root: act}).URL}, Paths: paths, Root: stby, Release: func() string { return stbyRel }}
+	if _, err := s2.Pass(context.Background()); !errors.Is(err, ErrReleaseDiffers) {
+		t.Fatalf("active without a release: %v", err)
+	}
+	// Both on the same release: the pass copies again.
+	actRel = "r2"
+	write(t, act, "/etc/app/a.conf", "new release, edited", 0o644)
+	if r, err := s.Pass(context.Background()); err != nil || len(r.Changed) != 1 {
+		t.Fatalf("pass on one release: %+v %v", r, err)
+	}
+	// A standby that does not check copies whatever the active runs.
+	actRel = "r3"
+	write(t, act, "/etc/app/a.conf", "r3", 0o644)
+	s.Release = nil
+	if r, err := s.Pass(context.Background()); err != nil || len(r.Changed) != 1 {
+		t.Fatalf("pass without a check: %+v %v", r, err)
 	}
 }

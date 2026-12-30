@@ -74,6 +74,10 @@ func TestConfigParse(t *testing.T) {
 		c.Cleanup.RouteProtocol != 100 || !c.Cleanup.FlushXfrm || c.Sync.Trees[0] != "/opt/epdg/config" {
 		t.Errorf("%+v", c)
 	}
+	r, err := ParseConfig([]byte(strings.Replace(testYAML, "paths: [/etc/default/easycore-epdg]", "paths: [/etc/default/easycore-epdg], release_file: /var/lib/epdg/state/kit-release", 1)), "t")
+	if err != nil || r.Sync.ReleaseFile != "/var/lib/epdg/state/kit-release" {
+		t.Errorf("release_file: %v %q", err, r.Sync.ReleaseFile)
+	}
 	if ls := c.Units[1].Listeners(); len(ls) != 5 || ls[0].String() != "udp 198.51.100.30:500" {
 		t.Errorf("%v", ls)
 	}
@@ -98,6 +102,7 @@ func TestConfigRejects(t *testing.T) {
 		"status url":          {"status_url: http://", "status_url: ftp://"},
 		"proto range":         {"route_protocol: 100", "route_protocol: 300"},
 		"relative sync path":  {"paths: [/etc/default/easycore-epdg]", "paths: [etc/default]"},
+		"relative release":    {"paths: [/etc/default/easycore-epdg]", "paths: [/etc/default/easycore-epdg], release_file: state/kit-release"},
 		"unit name":           {"name: epdg-aaa.service", "name: epdg-aaa"},
 		"no frr abs":          {"frr_conf: /etc/frr/frr.conf", "frr_conf: frr.conf"},
 	} {

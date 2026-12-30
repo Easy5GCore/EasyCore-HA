@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -108,7 +109,8 @@ func cmdRun(ctx context.Context, args []string, stderr io.Writer) error {
 		}
 		return nil
 	}
-	data, err := filedata.New(filedata.Config{Node: node, Key: key, Paths: cfg.Sync.Paths, Trees: cfg.Sync.Trees, Log: log, OnChange: onFilesChanged})
+	data, err := filedata.New(filedata.Config{Node: node, Key: key, Paths: cfg.Sync.Paths, Trees: cfg.Sync.Trees, Log: log, OnChange: onFilesChanged,
+		Release: releaseReader(cfg.Sync.ReleaseFile)})
 	if err != nil {
 		return err
 	}
@@ -266,5 +268,20 @@ func dualActiveLeftovers(ctx context.Context, run epdg.Runner, log *slog.Logger)
 	}
 	if _, err := os.Stat(hanode.RunDir + "/serving"); err == nil {
 		log.Warn("active-standby: the dual-active serving marker is still there: stop epdg-serve.service (buckets retire did not run)", "marker", hanode.RunDir+"/serving")
+	}
+}
+
+// releaseReader reads the stack's release from f at each call ("" when f is
+// unset or unreadable); nil when f is unset, so the file sync never checks.
+func releaseReader(f string) func() string {
+	if f == "" {
+		return nil
+	}
+	return func() string {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(b))
 	}
 }

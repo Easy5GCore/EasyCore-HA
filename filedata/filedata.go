@@ -63,6 +63,12 @@ type Config struct {
 	Port int
 	// MaxSize bounds one file (filesync's default when 0).
 	MaxSize int64
+	// Release, when set, is the product release this node runs (read at
+	// each pass): it goes into the manifest this node serves, and a standby
+	// copies nothing while the active runs another one. A rolling upgrade
+	// then never puts the files the upgraded node wrote back to the other
+	// release's; such a pass counts as caught up (LastPass.Held says why).
+	Release func() string
 	// Interval and Retry: the time between two passes after a success and
 	// after a failure (DefaultInterval, DefaultRetry).
 	Interval, Retry time.Duration
@@ -98,7 +104,9 @@ type pass struct {
 	started, ended time.Time
 	err            error
 	refused        []string
-	res            filesync.Result
+	// held: the nodes run different releases, the pass copied nothing.
+	held string
+	res  filesync.Result
 }
 
 var _ ha.Data = (*Data)(nil)
@@ -143,7 +151,7 @@ func (d *Data) activeMarker() bool {
 // Handler serves this node's files to the standby while the node is active
 // (503 otherwise: a standby never serves its copy).
 func (d *Data) Handler() http.Handler {
-	srv := &filesync.Server{Paths: d.cfg.Paths, Trees: d.cfg.Trees, Root: d.cfg.Root, Token: d.token, MaxSize: d.cfg.MaxSize, Log: d.log}
+	srv := &filesync.Server{Paths: d.cfg.Paths, Trees: d.cfg.Trees, Root: d.cfg.Root, Token: d.token, MaxSize: d.cfg.MaxSize, Release: d.cfg.Release, Log: d.log}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !d.activeMarker() {
 			http.Error(w, "this node is not active", http.StatusServiceUnavailable)
@@ -188,7 +196,7 @@ func (d *Data) syncer() *filesync.Syncer {
 		src = filesync.HTTPSource{Base: base, Token: d.token, MaxSize: d.cfg.MaxSize, Client: &http.Client{Timeout: 2 * time.Minute}}
 	}
 	return &filesync.Syncer{Source: src, Paths: d.cfg.Paths, Trees: d.cfg.Trees, Root: d.cfg.Root, TrashDir: d.cfg.TrashDir,
-		MaxSize: d.cfg.MaxSize, OnChange: d.cfg.OnChange, Log: d.log}
+		MaxSize: d.cfg.MaxSize, Release: d.cfg.Release, OnChange: d.cfg.OnChange, Log: d.log}
 }
 
 // Pause stops the passes (the node is becoming active): a running pass is
@@ -248,15 +256,27 @@ func (d *Data) Follow(ctx context.Context) error {
 	p.res, p.err = d.syncer().Pass(pctx)
 	p.refused = p.res.Refused
 	p.ended = d.cfg.Now()
+	if errors.Is(p.err, filesync.ErrReleaseDiffers) {
+		// Half a rolling upgrade: this node keeps its own release's files.
+		// Not a failure: the standby stays eligible.
+		p.held, p.err = p.err.Error(), nil
+	}
 	if p.err != nil {
 		p.err = fmt.Errorf("file sync from the peer: %w", p.err)
 	}
 	d.state.Lock()
 	d.cancel = nil
+	wasHeld := d.last.held
 	if !d.paused {
 		d.last = p
 	}
 	d.state.Unlock()
+	switch {
+	case p.held != "" && wasHeld == "":
+		d.log.Info("file sync: holding, nothing is copied until both nodes run the same release", "why", p.held)
+	case p.held == "" && wasHeld != "" && p.err == nil:
+		d.log.Info("file sync: both nodes run the same release again: copying")
+	}
 	switch {
 	case errors.Is(p.err, filesync.ErrMassDelete):
 		d.log.Error("file sync: refused to trash files the active no longer lists", "trees", p.refused)
@@ -284,6 +304,8 @@ type LastPass struct {
 	Written int
 	Trashed int
 	Refused []string
+	// Held: the nodes run different releases, the pass copied nothing.
+	Held string
 }
 
 // Last reports the last pass (false: none since the node last followed).
@@ -294,7 +316,7 @@ func (d *Data) Last() (LastPass, bool) {
 	if l.ended.IsZero() {
 		return LastPass{}, false
 	}
-	out := LastPass{At: l.ended, OK: l.err == nil, Checked: l.res.Checked, Written: len(l.res.Changed), Trashed: len(l.res.Trashed), Refused: l.refused}
+	out := LastPass{At: l.ended, OK: l.err == nil, Checked: l.res.Checked, Written: len(l.res.Changed), Trashed: len(l.res.Trashed), Refused: l.refused, Held: l.held}
 	if l.err != nil {
 		out.Error = l.err.Error()
 	}

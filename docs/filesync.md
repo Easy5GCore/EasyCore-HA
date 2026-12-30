@@ -33,7 +33,7 @@ the snapshot for the fetch that follows, so a busy database still converges. The
 ## Wire format (version 2)
 
 ```
-GET /manifest                    {"version":2,"entries":[{path,sha256,mode,size,owner,group,dir,tree,snapshot}],"trees":[...]}
+GET /manifest                    {"version":2,"entries":[{path,sha256,mode,size,owner,group,dir,tree,snapshot}],"trees":[...],"release":"..."}
 GET /file?path=<abs>&sha256=<s>  the file's bytes (a kept snapshot by its sum)
 ```
 
@@ -53,3 +53,13 @@ s := &filesync.Syncer{
 }
 res, err := s.Pass(ctx) // errors.Is(err, filesync.ErrMassDelete): alert
 ```
+
+## Releases
+
+The files a product renders depend on its release. During a rolling upgrade one node runs the new release and the other
+the old one, so a pass from the old active would put the files the upgraded standby just wrote back to the old
+release's. Set `Release` on both sides (`Server.Release` names this node's release in the manifest, `Syncer.Release`
+compares it with its own) and a pass copies nothing while they differ: it returns `filesync.ErrReleaseDiffers`. An
+active that names no release (an older controller) counts as another release. Package filedata reports such a pass as
+held (`LastPass.Held`), not failed: the standby stays caught up and eligible. The ePDG controller reads the release from
+`sync.release_file` at each pass (the kit writes it at each install).

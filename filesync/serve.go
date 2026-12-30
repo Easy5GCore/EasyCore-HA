@@ -41,6 +41,9 @@ type Server struct {
 	// Snapshots read the listed paths through a function that returns a
 	// consistent copy (an SQLite online backup) instead of the raw file.
 	Snapshots map[string]func(ctx context.Context, path string) ([]byte, error)
+	// Release, when set, names the product release this node runs in the
+	// manifest (Manifest.Release), for a standby that checks it.
+	Release func() string
 	// Log is optional.
 	Log interface {
 		Warn(msg string, args ...any)
@@ -164,6 +167,9 @@ func (s *Server) fileEntry(ctx context.Context, p, tree string, st fs.FileInfo) 
 // BuildManifest lists the allowlisted files and tree directories that exist.
 func (s *Server) BuildManifest(ctx context.Context) (Manifest, error) {
 	m := Manifest{Version: Version, Entries: []Entry{}, Trees: []string{}}
+	if s.Release != nil {
+		m.Release = s.Release()
+	}
 	for _, p := range s.Paths {
 		p = filepath.Clean(p)
 		st, err := os.Lstat(s.full(p))
