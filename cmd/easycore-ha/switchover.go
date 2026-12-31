@@ -242,7 +242,7 @@ func clip(s string) string {
 
 // cmdSwitchoverKey is `easycore-ha switchover-key`: it prints the switchover
 // key derived from this node's pair key (root only: the pair key is 0600),
-// for the packet core's ePDG settings.
+// for the packet core's ePDG (or EasyAGW) settings.
 func cmdSwitchoverKey(args []string, stdout, stderr io.Writer) error {
 	fs := newFlags("switchover-key", stderr)
 	keyPath := fs.String("key", ha.PairKeyFile, "pair key file")
@@ -256,7 +256,7 @@ func cmdSwitchoverKey(args []string, stdout, stderr io.Writer) error {
 	k := signedreq.DeriveKey(pk)
 	fmt.Fprintf(stdout, "Switchover Key: %s\nKey ID: %s\n\n", hex.EncodeToString(k), signedreq.KeyID(k))
 	fmt.Fprintln(stdout, "Both nodes derive the same key from the pair key. Give it to the packet core once (EasyOpen5GS:")
-	fmt.Fprintln(stdout, "PUT /api/v1/ha/cluster/epdg/switchover-key); it opens the signed switchover on the public role")
+	fmt.Fprintf(stdout, "PUT /api/v1/ha/cluster/%s/switchover-key); it opens the signed switchover on the public role\n", productName)
 	fmt.Fprintln(stdout, "port and nothing else. A new pair key makes a new switchover key.")
 	return nil
 }

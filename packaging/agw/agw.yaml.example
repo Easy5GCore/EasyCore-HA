@@ -1,0 +1,30 @@
+# The EasyAGW pair (EasyCore-HA package agw): the same file on both nodes. All addresses are documentation addresses.
+floating:
+  # TWAG_IP: the RADIUS (and RadSec, and SoftGRE tunnel) address the access points send to.
+  link: twag0
+  network_file: 10-twag0.network
+  addresses: [203.0.113.50/32]
+ospf_interface: twag0
+frr_conf: /etc/frr/frr.conf
+units:
+  - name: easyagw.service
+    listen: ["udp 203.0.113.50:1812", "udp 203.0.113.50:1813"]
+slice: agwha.slice
+role_file: /run/easyagw/role
+health_url: http://127.0.0.1:8085/api/v1/health
+# The daemon's checks that count on the active node (empty: every check it reports).
+checks: [radius_listener, sta, s2a_echo, gtp0]
+# The access side (vlan or tunnel). Leave it out for an auth_only site without an access NIC.
+access:
+  interface: br-agw
+  gateway: 10.10.60.1
+  garp: {count: 3, interval: 200ms, repeat_for: 30s}
+cleanup:
+  links: [gtp0, br-agw]
+  link_prefixes: [gre-]
+sync:
+  # The daemon's live settings (the SSID table, the per-AP secrets, the log level), exported on the active node.
+  paths: [/var/lib/easyagw-kit/ha/live.yaml]
+  release_file: /var/lib/easyagw-kit/kit-release
+wait: 60s
+stop_wait: 15s

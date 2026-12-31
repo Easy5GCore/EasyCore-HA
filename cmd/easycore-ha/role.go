@@ -104,7 +104,7 @@ func roleOf(st ha.Status, node hanode.Node, floating []string, now time.Time) ro
 		floating = []string{}
 	}
 	return roleInfo{
-		Product: "epdg", Version: version, Paired: true, Term: st.Term, Maintenance: st.Maintenance,
+		Product: productName, Version: version, Paired: true, Term: st.Term, Maintenance: st.Maintenance,
 		Healthy: st.Health.OK, Detail: st.Health.Detail, Eligible: st.Eligible, NotEligible: st.NotEligible, Alerts: len(st.Alerts), Floating: floating, Updated: st.Updated,
 		roleNode: roleNode{Node: string(node.ID), Hostname: node.Hostname, Role: string(st.Role),
 			Management: addr(node.Management), Transit: addr(node.Transit), Loopback: addr(node.Loopback), Link: addr(node.Link)},
@@ -151,7 +151,12 @@ func roleHandler(status func() ha.Status, node hanode.Node, floating []string, s
 // roleListen is where the role answers: the configured address, or the
 // node's management address on rolePort; "" when turned off.
 func roleListen(cfg *epdg.Config, node hanode.Node) string {
-	switch cfg.RoleListen {
+	return roleListenAt(cfg.RoleListen, node)
+}
+
+// roleListenAt is roleListen for a configured value (both products).
+func roleListenAt(configured string, node hanode.Node) string {
+	switch configured {
 	case "off":
 		return ""
 	case "":
@@ -160,7 +165,7 @@ func roleListen(cfg *epdg.Config, node hanode.Node) string {
 		}
 		return net.JoinHostPort(node.Management.String(), strconv.Itoa(rolePort))
 	}
-	return cfg.RoleListen
+	return configured
 }
 
 // serveRole runs the role server until ctx ends. A failure to listen is

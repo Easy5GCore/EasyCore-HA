@@ -1,0 +1,8 @@
+[Unit]
+Description=EasyAGW gateway daemon (every process of the pair's service lives here)
+Documentation=https://github.com/Easy5GCore/EasyCore-HA
+
+# The kit's easyagw.service carries Slice=agwha.slice on a pair node, so the
+# controller can kill the daemon at once through
+# /sys/fs/cgroup/agwha.slice/cgroup.kill.
+[Slice]

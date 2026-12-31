@@ -1,5 +1,12 @@
 // Command easycore-ha is the active/standby controller of an ePDG host pair
-// and the command line that drives it.
+// (or, built for it, of an EasyAGW host pair) and the command line that
+// drives it.
+//
+// The pair it controls is chosen at build time: the default build is the
+// ePDG's; -ldflags "-X main.productName=agw" builds the EasyAGW controller
+// (package agw: the floating RADIUS address and the gateway daemon; no
+// dual-active, no buckets). Every command below works the same for both but
+// the dual-active ones, which are the ePDG's alone.
 //
 //	easycore-ha run [-config FILE] [-node FILE] [-key FILE]   the daemon
 //	easycore-ha status [-json]
@@ -30,12 +37,41 @@ import (
 // version is set at build time (-ldflags "-X main.version=...").
 var version = "dev"
 
+// productName is the pair this binary controls: "epdg" (the default) or
+// "agw" (-ldflags "-X main.productName=agw").
+var productName = "epdg"
+
 // product is the ePDG host as the HA module sees it: no database, files
 // only; the GTP-C restart counter is passed to the controller explicitly.
 var product = hanode.Product{Name: "epdg", Display: "ePDG"}
 
+// agwProduct is the EasyAGW host: files only, like the ePDG. Its paths are
+// /etc/agw, /run/agw/ha and /var/lib/agw/ha, apart from the daemon's own
+// /etc/easyagw, /run/easyagw and /var/lib/easyagw, which its unprivileged
+// user may write.
+var agwProduct = hanode.Product{Name: "agw", Display: "EasyAGW"}
+
+// isAGW: this binary controls an EasyAGW pair.
+func isAGW() bool { return productName == "agw" }
+
+// selected is the product of this build.
+func selected() (hanode.Product, error) {
+	switch productName {
+	case "epdg":
+		return product, nil
+	case "agw":
+		return agwProduct, nil
+	}
+	return hanode.Product{}, fmt.Errorf("built for an unknown product %q (want epdg or agw)", productName)
+}
+
 func main() {
-	if err := hanode.Configure(product); err != nil {
+	p, err := selected()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "easycore-ha:", err)
+		os.Exit(1)
+	}
+	if err := hanode.Configure(p); err != nil {
 		fmt.Fprintln(os.Stderr, "easycore-ha:", err)
 		os.Exit(1)
 	}
@@ -72,7 +108,11 @@ func execute(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	cmd, rest := args[0], args[1:]
 	switch cmd {
 	case "run":
-		err = cmdRun(ctx, rest, stderr)
+		if isAGW() {
+			err = cmdRunAGW(ctx, rest, stderr)
+		} else {
+			err = cmdRun(ctx, rest, stderr)
+		}
 	case "status", "switchover", "maintenance", "release", "promote":
 		err = cmdControl(ctx, cmd, rest, stdout, stderr)
 	case "init":
@@ -80,13 +120,24 @@ func execute(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	case "switchover-key":
 		err = cmdSwitchoverKey(rest, stdout, stderr)
 	case "check":
-		err = cmdCheck(rest, stdout, stderr)
-	case "buckets":
-		err = cmdBuckets(ctx, rest, stdout, stderr)
-	case "bucket":
-		err = cmdBucket(ctx, rest, stdout, stderr)
-	case "serve":
-		err = cmdServe(ctx, rest, stdout, stderr)
+		if isAGW() {
+			err = cmdCheckAGW(rest, stdout, stderr)
+		} else {
+			err = cmdCheck(rest, stdout, stderr)
+		}
+	case "buckets", "bucket", "serve":
+		if isAGW() {
+			fmt.Fprintf(stderr, "easycore-ha: %s is the ePDG's dual-active: an EasyAGW pair is active/standby only\n", cmd)
+			return 2
+		}
+		switch cmd {
+		case "buckets":
+			err = cmdBuckets(ctx, rest, stdout, stderr)
+		case "bucket":
+			err = cmdBucket(ctx, rest, stdout, stderr)
+		default:
+			err = cmdServe(ctx, rest, stdout, stderr)
+		}
 	case "version", "-version", "--version":
 		fmt.Fprintf(stdout, "easycore-ha %s\n", version)
 	case "help", "-h", "-help", "--help":
